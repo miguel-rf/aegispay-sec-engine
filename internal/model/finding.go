@@ -99,6 +99,18 @@ const (
 	DecisionAllowInfo      Decision = "ALLOW_INFO"
 )
 
+// DecisionRank orders risk decisions monotonically so extra risk signals can never weaken a block.
+func DecisionRank(d Decision) int {
+	switch d {
+	case DecisionBlock:
+		return 3
+	case DecisionReview:
+		return 2
+	default:
+		return 1
+	}
+}
+
 // Finding is the canonical normalized representation shared across all scanners and subcommands.
 type Finding struct {
 	CanonicalID      string       `json:"canonical_id"`
@@ -107,11 +119,13 @@ type Finding struct {
 	Severity         Severity     `json:"severity"`
 	Title            string       `json:"title"`
 	Description      string       `json:"description,omitempty"`
+	Target           string       `json:"target,omitempty"`
 	Package          string       `json:"package,omitempty"`
 	InstalledVersion string       `json:"installed_version,omitempty"`
 	FixedVersion     string       `json:"fixed_version,omitempty"`
 	Location         string       `json:"location,omitempty"`
 	StartLine        int          `json:"start_line,omitempty"`
+	SnippetHash      string       `json:"snippet_hash,omitempty"`
 	RuleID           string       `json:"rule_id,omitempty"`
 	Sources          []string     `json:"sources"`
 	Aliases          []string     `json:"aliases,omitempty"`
@@ -123,6 +137,9 @@ type Finding struct {
 	RelatedKEVIDs    []string     `json:"related_kev_ids,omitempty"`
 	EPSS             float64      `json:"epss"`
 	EPSSKnown        bool         `json:"epss_known"`
+	RelatedEPSS      float64      `json:"related_epss,omitempty"`
+	RelatedEPSSKnown bool         `json:"related_epss_known,omitempty"`
+	RelatedEPSSID    string       `json:"related_epss_id,omitempty"`
 	CVSSScore        float64      `json:"cvss_score,omitempty"`
 	Decision         Decision     `json:"decision,omitempty"`
 	DecisionReason   string       `json:"decision_reason,omitempty"`
@@ -155,15 +172,24 @@ func (f *Finding) AllIdentifiers() []string {
 }
 
 // ComputeFingerprint derives a deterministic, stable identifier suitable for baseline diffing.
+// For SAST findings, avoids brittle absolute line numbers by hashing rule + file + code snippet when available.
 func (f *Finding) ComputeFingerprint() string {
 	var raw string
 	switch f.Category {
 	case CategoryVuln:
-		raw = fmt.Sprintf("vuln|%s|%s", strings.ToUpper(strings.TrimSpace(f.CanonicalID)), strings.ToLower(strings.TrimSpace(f.Package)))
+		raw = fmt.Sprintf("vuln|%s|%s|%s",
+			strings.ToUpper(strings.TrimSpace(f.CanonicalID)),
+			strings.ToLower(strings.TrimSpace(f.Package)),
+			strings.ToLower(strings.TrimSpace(f.Target)),
+		)
 	case CategorySecret:
 		raw = fmt.Sprintf("secret|%s|%s|%d", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), f.StartLine)
 	case CategorySAST:
-		raw = fmt.Sprintf("sast|%s|%s|%d", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), f.StartLine)
+		if strings.TrimSpace(f.SnippetHash) != "" {
+			raw = fmt.Sprintf("sast|%s|%s|%s", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), strings.TrimSpace(f.SnippetHash))
+		} else {
+			raw = fmt.Sprintf("sast|%s|%s", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location))
+		}
 	case CategoryMisconfig:
 		raw = fmt.Sprintf("misconfig|%s|%s|%d", strings.ToUpper(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), f.StartLine)
 	default:
@@ -183,6 +209,24 @@ type ScannerStatus struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// IntelStatus reports health and provenance of each threat-intelligence source (KEV, EPSS, OSV).
+type IntelStatus struct {
+	Source    string `json:"source"`
+	Status    string `json:"status"` // "ok", "snapshot", "stale", "unavailable", "skipped"
+	Entries   int    `json:"entries,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// Provenance identifies the exact repository, commit, product, and policy evaluated by the gate.
+type Provenance struct {
+	Repository   string `json:"repository,omitempty"`
+	CommitSHA    string `json:"commit_sha,omitempty"`
+	Product      string `json:"product,omitempty"`
+	PolicySHA256 string `json:"policy_sha256,omitempty"`
+	RulesRef     string `json:"rules_ref,omitempty"`
+}
+
 // GateSummary aggregates counts and overall verdict.
 type GateSummary struct {
 	Verdict                 string `json:"verdict"` // "PASS" or "BLOCK"
@@ -194,16 +238,21 @@ type GateSummary struct {
 	AllowedBaselineCount    int    `json:"allowed_baseline_count"`
 	AllowedInfoCount        int    `json:"allowed_info_count"`
 	MandatoryScannerFailure bool   `json:"mandatory_scanner_failure"`
+	KEVUnavailableFailure   bool   `json:"kev_unavailable_failure"`
 	ExpiredExceptionsCount  int    `json:"expired_exceptions_count"`
+	RejectedExceptionsCount int    `json:"rejected_exceptions_count"`
 }
 
 // GateReport is the structured JSON output produced by `sec-engine gate`.
 type GateReport struct {
-	SchemaVersion     string          `json:"schema_version"`
-	EngineVersion     string          `json:"engine_version"`
-	EvaluatedAt       string          `json:"evaluated_at"`
-	Summary           GateSummary     `json:"summary"`
-	ScannerStatuses   []ScannerStatus `json:"scanner_statuses,omitempty"`
-	ExpiredExceptions []string        `json:"expired_exceptions,omitempty"`
-	Findings          []Finding       `json:"findings"`
+	SchemaVersion      string          `json:"schema_version"`
+	EngineVersion      string          `json:"engine_version"`
+	EvaluatedAt        string          `json:"evaluated_at"`
+	Provenance         Provenance      `json:"provenance,omitempty"`
+	Summary            GateSummary     `json:"summary"`
+	ScannerStatuses    []ScannerStatus `json:"scanner_statuses,omitempty"`
+	IntelStatuses      []IntelStatus   `json:"intel_statuses,omitempty"`
+	ExpiredExceptions  []string        `json:"expired_exceptions,omitempty"`
+	RejectedExceptions []string        `json:"rejected_exceptions,omitempty"`
+	Findings           []Finding       `json:"findings"`
 }

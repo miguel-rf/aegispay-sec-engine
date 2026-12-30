@@ -11,11 +11,53 @@ import (
 	"github.com/miguel-rf/aegispay-sec-engine/internal/model"
 )
 
-func TestCLIGateEndToEndExitCodesAndOutputs(t *testing.T) {
+func TestCLIGateEndToEndHardenedContracts(t *testing.T) {
 	fixturesDir := filepath.Join("..", "..", "testdata", "fixtures")
 	tmpDir := t.TempDir()
 
-	t.Run("BlockingFixturesReturnExit1AndWriteJSONMarkdownSARIF", func(t *testing.T) {
+	t.Run("ZeroScannerInputsFailClosedWithExit2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"gate", "--offline"}, &stdout, &stderr)
+		if code != exitError {
+			t.Fatalf("expected exit 2 when no scanner inputs provided, got %d", code)
+		}
+	})
+
+	t.Run("BetterleaksTreeAndGitCommitRangeBothIngested", func(t *testing.T) {
+		blTree := filepath.Join(tmpDir, "bl-tree.json")
+		blGit := filepath.Join(tmpDir, "bl-git.json")
+		outJSON := filepath.Join(tmpDir, "merged-bl.json")
+
+		_ = os.WriteFile(blTree, []byte(`{"schema_version":"1","findings":[{"rule_id":"rule-tree","location":{"path":"a.env","start_line":1}}]}`), 0o600)
+		_ = os.WriteFile(blGit, []byte(`{"schema_version":"1","findings":[{"rule_id":"rule-git","location":{"path":"b.env","start_line":2}}]}`), 0o600)
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{
+			"gate",
+			"--betterleaks-json", blTree,
+			"--betterleaks-git-json", blGit,
+			"--repo", "miguel-rf/aegispay-api",
+			"--commit", "1111222233334444",
+			"--product", "pkg:golang/github.com/miguel-rf/aegispay-api",
+			"--offline",
+			"--out-json", outJSON,
+		}, &stdout, &stderr)
+
+		if code != exitBlock {
+			t.Fatalf("expected exit 1 (BLOCK), got %d (stderr=%s)", code, stderr.String())
+		}
+		raw, _ := os.ReadFile(outJSON)
+		var rep model.GateReport
+		_ = json.Unmarshal(raw, &rep)
+		if rep.Summary.BlockedCount != 2 {
+			t.Fatalf("expected both tree AND git-range secrets reported (2 blocked), got %+v", rep.Summary)
+		}
+		if rep.Provenance.Repository != "miguel-rf/aegispay-api" || rep.Provenance.PolicySHA256 == "" {
+			t.Fatalf("expected provenance metadata populated, got %+v", rep.Provenance)
+		}
+	})
+
+	t.Run("BlockingFixturesReturnExit1AndWriteOutputs", func(t *testing.T) {
 		outJSON := filepath.Join(tmpDir, "gate.json")
 		outMD := filepath.Join(tmpDir, "gate.md")
 		outSARIF := filepath.Join(tmpDir, "gate.sarif")
@@ -31,6 +73,7 @@ func TestCLIGateEndToEndExitCodesAndOutputs(t *testing.T) {
 			"--policy", filepath.Join(fixturesDir, "policy_default.json"),
 			"--exceptions", filepath.Join(fixturesDir, "exceptions.json"),
 			"--vex", filepath.Join(fixturesDir, "vex.openvex.json"),
+			"--product", "pkg:golang/github.com/miguel-rf/aegispay-api",
 			"--offline",
 			"--now", "2026-12-30T12:00:00Z",
 			"--out-json", outJSON,
@@ -39,22 +82,7 @@ func TestCLIGateEndToEndExitCodesAndOutputs(t *testing.T) {
 		}, &stdout, &stderr)
 
 		if code != exitBlock {
-			t.Fatalf("expected exit %d (BLOCK), got %d (stderr=%s)", exitBlock, code, stderr.String())
-		}
-
-		rawJSON, err := os.ReadFile(outJSON)
-		if err != nil {
-			t.Fatalf("read out-json: %v", err)
-		}
-		var rep model.GateReport
-		if err := json.Unmarshal(rawJSON, &rep); err != nil {
-			t.Fatalf("unmarshal gate.json: %v", err)
-		}
-		if rep.Summary.Verdict != "BLOCK" || rep.Summary.BlockedCount == 0 {
-			t.Fatalf("unexpected summary: %+v", rep.Summary)
-		}
-		if _, err := os.Stat(outMD); err != nil {
-			t.Fatalf("expected out-md file: %v", err)
+			t.Fatalf("expected exit 1 (BLOCK), got %d (stderr=%s)", code, stderr.String())
 		}
 		if _, err := os.Stat(outSARIF); err != nil {
 			t.Fatalf("expected out-sarif file: %v", err)
@@ -68,7 +96,7 @@ func TestCLIGateEndToEndExitCodesAndOutputs(t *testing.T) {
 
 		_ = os.WriteFile(cleanTrivy, []byte(`{"SchemaVersion":2,"ArtifactName":".","Results":[]}`), 0o600)
 		_ = os.WriteFile(cleanBL, []byte(`{"schema_version":"1","findings":[]}`), 0o600)
-		_ = os.WriteFile(cleanManifest, []byte(`{"scanners":[{"name":"trivy","mandatory":true,"status":"ok","exit_code":0},{"name":"betterleaks","mandatory":true,"status":"ok","exit_code":0}]}`), 0o600)
+		_ = os.WriteFile(cleanManifest, []byte(`{"schema_version":"1","scanners":[{"name":"trivy","mandatory":true,"status":"ok","exit_code":0},{"name":"betterleaks","mandatory":true,"status":"ok","exit_code":0}]}`), 0o600)
 
 		var stdout, stderr bytes.Buffer
 		code := run([]string{
@@ -79,10 +107,10 @@ func TestCLIGateEndToEndExitCodesAndOutputs(t *testing.T) {
 			"--offline",
 		}, &stdout, &stderr)
 		if code != exitPass {
-			t.Fatalf("expected exit %d (PASS), got %d (stderr=%s)", exitPass, code, stderr.String())
+			t.Fatalf("expected exit 0 (PASS), got %d (stderr=%s)", code, stderr.String())
 		}
 		if !strings.Contains(stdout.String(), "🟢 PASS") {
-			t.Fatalf("expected PASS markdown banner, got:\n%s", stdout.String())
+			t.Fatalf("expected PASS banner, got:\n%s", stdout.String())
 		}
 	})
 

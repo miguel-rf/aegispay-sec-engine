@@ -1,7 +1,6 @@
 package ingest
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -29,23 +28,31 @@ type betterleaksV2Finding struct {
 }
 
 // ParseBetterleaksJSON parses Betterleaks v2 JSON output (`{"schema_version":"1","findings":[...]}`).
-// Never copies raw secret values into findings (defense against accidental secret re-disclosure).
+// Strictly validates schema_version == "1" and never copies raw secret values into findings.
 func ParseBetterleaksJSON(path string) ([]model.Finding, error) {
+	return parseBetterleaksWithSource(path, "betterleaks")
+}
+
+// ParseBetterleaksGitJSON parses Betterleaks v2 commit-range JSON output preserving distinct provenance.
+func ParseBetterleaksGitJSON(path string) ([]model.Finding, error) {
+	return parseBetterleaksWithSource(path, "betterleaks-git")
+}
+
+func parseBetterleaksWithSource(path, sourceName string) ([]model.Finding, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read betterleaks json %s: %w", path, err)
 	}
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
+	if strings.TrimSpace(string(raw)) == "" {
 		return nil, fmt.Errorf("betterleaks json %s is empty", path)
 	}
 
 	var doc betterleaksV2Report
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := decodeSingleJSON(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse betterleaks v2 json %s: %w", path, err)
 	}
-	if doc.SchemaVersion == "" && doc.Findings == nil {
-		return nil, fmt.Errorf("betterleaks json %s missing v2 schema_version and findings fields", path)
+	if doc.SchemaVersion != "1" {
+		return nil, fmt.Errorf("betterleaks json %s has unsupported schema_version %q (expected \"1\")", path, doc.SchemaVersion)
 	}
 
 	findings := make([]model.Finding, 0, len(doc.Findings))
@@ -61,7 +68,7 @@ func ParseBetterleaksJSON(path string) ([]model.Finding, error) {
 		if line == 0 {
 			line = bf.StartLine
 		}
-		loc := strings.TrimSpace(bf.Location.Path)
+		loc := normalizePath(bf.Location.Path)
 
 		f := model.Finding{
 			CanonicalID:  "SECRET:" + ruleID,
@@ -69,10 +76,11 @@ func ParseBetterleaksJSON(path string) ([]model.Finding, error) {
 			Severity:     model.SeverityCritical,
 			Title:        firstNonEmpty(bf.Description, "Potential secret detected: "+ruleID),
 			Description:  fmt.Sprintf("Betterleaks v2 rule %q matched in %s (secret value redacted)", ruleID, loc),
+			Target:       loc,
 			Location:     loc,
 			StartLine:    line,
 			RuleID:       ruleID,
-			Sources:      []string{"betterleaks"},
+			Sources:      []string{sourceName},
 			Reachability: model.ReachabilityReachable,
 		}
 		f.Fingerprint = f.ComputeFingerprint()

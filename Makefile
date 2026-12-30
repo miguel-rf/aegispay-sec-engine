@@ -20,7 +20,7 @@ test:
 	go test -race -count=1 -v ./...
 
 benchmark:
-	go test -race -count=1 -v ./internal/policy -run TestGateBenchmarkPrecisionAndFalseNegatives
+	go test -race -count=1 -v ./internal/policy -run TestPolicyConformanceSuite
 
 vulncheck:
 	govulncheck ./...

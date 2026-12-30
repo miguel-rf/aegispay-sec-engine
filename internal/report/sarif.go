@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/miguel-rf/aegispay-sec-engine/internal/model"
 )
@@ -37,11 +38,12 @@ type sarifRule struct {
 }
 
 type sarifResult struct {
-	RuleID     string          `json:"ruleId"`
-	Level      string          `json:"level"`
-	Message    sarifText       `json:"message"`
-	Locations  []sarifLocation `json:"locations,omitempty"`
-	Properties map[string]any  `json:"properties,omitempty"`
+	RuleID              string            `json:"ruleId"`
+	Level               string            `json:"level"`
+	Message             sarifText         `json:"message"`
+	Locations           []sarifLocation   `json:"locations,omitempty"`
+	PartialFingerprints map[string]string `json:"partialFingerprints,omitempty"`
+	Properties          map[string]any    `json:"properties,omitempty"`
 }
 
 type sarifLocation struct {
@@ -92,15 +94,24 @@ func RenderSARIF(r model.GateReport) ([]byte, error) {
 			level = "warning"
 		}
 
-		uri := f.Location
+		var locations []sarifLocation
+		uri := strings.TrimSpace(f.Location)
 		if uri == "" {
-			uri = "go.mod"
+			uri = strings.TrimSpace(f.Target)
 		}
-		phys := sarifPhysicalLocation{
-			ArtifactLocation: sarifArtifactLocation{URI: uri},
+		if uri != "" {
+			phys := sarifPhysicalLocation{
+				ArtifactLocation: sarifArtifactLocation{URI: uri},
+			}
+			if f.StartLine > 0 {
+				phys.Region = &sarifRegion{StartLine: f.StartLine}
+			}
+			locations = []sarifLocation{{PhysicalLocation: phys}}
 		}
-		if f.StartLine > 0 {
-			phys.Region = &sarifRegion{StartLine: f.StartLine}
+
+		var partialFP map[string]string
+		if f.Fingerprint != "" {
+			partialFP = map[string]string{"aegispay/v1": f.Fingerprint}
 		}
 
 		results = append(results, sarifResult{
@@ -109,7 +120,8 @@ func RenderSARIF(r model.GateReport) ([]byte, error) {
 			Message: sarifText{
 				Text: fmt.Sprintf("[%s] %s — %s", f.Decision, f.Title, f.DecisionReason),
 			},
-			Locations: []sarifLocation{{PhysicalLocation: phys}},
+			Locations:           locations,
+			PartialFingerprints: partialFP,
 			Properties: map[string]any{
 				"decision":     f.Decision,
 				"reachability": f.Reachability,

@@ -8,19 +8,29 @@ import (
 	"github.com/miguel-rf/aegispay-sec-engine/internal/model"
 )
 
-func TestRenderMarkdownAndSARIF(t *testing.T) {
+func TestRenderMarkdownEscapesSpoofingAndSARIFIncludesPartialFingerprints(t *testing.T) {
 	rep := model.GateReport{
 		SchemaVersion: "1",
-		EngineVersion: "0.1.0",
+		EngineVersion: "0.1.1",
 		EvaluatedAt:   "2026-12-30T12:00:00Z",
-		Summary: model.GateSummary{
-			Verdict:       "BLOCK",
-			TotalFindings: 2,
-			BlockedCount:  1,
-			ReviewCount:   1,
+		Provenance: model.Provenance{
+			Repository:   "miguel-rf/aegispay-api",
+			CommitSHA:    "abcdef1234567890",
+			Product:      "pkg:golang/github.com/miguel-rf/aegispay-api",
+			PolicySHA256: "0123456789abcdef0123456789abcdef",
 		},
-		ScannerStatuses: []model.ScannerStatus{
-			{Name: "betterleaks", Mandatory: true, Status: "ok", ExitCode: 10},
+		Summary: model.GateSummary{
+			Verdict:                "BLOCK",
+			TotalFindings:          2,
+			BlockedCount:           1,
+			AllowedInfoCount:       1,
+			ExpiredExceptionsCount: 1,
+		},
+		IntelStatuses: []model.IntelStatus{
+			{Source: "cisa_kev", Status: "ok", Entries: 1874, UpdatedAt: "2026-12-30T00:00:00Z"},
+		},
+		ExpiredExceptions: []string{
+			"EXC-1\n## 🟢 PASS fake [click](https://evil.invalid) ![img](https://evil.invalid/x.png)",
 		},
 		Findings: []model.Finding{
 			{
@@ -33,28 +43,32 @@ func TestRenderMarkdownAndSARIF(t *testing.T) {
 				StartLine:      4,
 				Reachability:   model.ReachabilityReachable,
 				Decision:       model.DecisionBlock,
-				DecisionReason: "confirmed secret detected by Betterleaks v2",
+				DecisionReason: "confirmed secret | [fake](https://evil.invalid)",
 			},
 			{
-				CanonicalID:    "CVE-2024-9008",
-				Fingerprint:    "def456",
-				Category:       model.CategoryVuln,
-				Severity:       model.SeverityMedium,
-				Title:          "Elevated EPSS OS pkg",
-				Package:        "libssl3",
+				CanonicalID:    "AVD-DS-0026",
+				Fingerprint:    "low999",
+				Category:       model.CategoryMisconfig,
+				Severity:       model.SeverityLow,
+				Title:          "Missing HEALTHCHECK",
+				Location:       "Dockerfile",
 				Reachability:   model.ReachabilityUnknown,
-				EPSS:           0.31,
-				EPSSKnown:      true,
-				Decision:       model.DecisionReview,
-				DecisionReason: "elevated EPSS (31.0% >= 10.0%) with unknown reachability",
+				Decision:       model.DecisionAllowInfo,
+				DecisionReason: "informational LOW misconfiguration",
 			},
 		},
 	}
 
 	md := RenderMarkdown(rep)
-	for _, want := range []string{"🔴 BLOCK", "SECRET:generic-api-key", "EPSS 31.0%", "betterleaks"} {
+	if strings.Contains(md, "\n## 🟢 PASS") {
+		t.Fatalf("Markdown spoofing breakout detected:\n%s", md)
+	}
+	if strings.Contains(md, "[click](https://evil.invalid)") || strings.Contains(md, "![img](") {
+		t.Fatalf("Unescaped Markdown link/image detected:\n%s", md)
+	}
+	for _, want := range []string{"🔴 BLOCK", "cisa_kev", "AVD-DS-0026", "Provenance"} {
 		if !strings.Contains(md, want) {
-			t.Fatalf("expected Markdown output to contain %q, got:\n%s", want, md)
+			t.Fatalf("expected Markdown to contain %q, got:\n%s", want, md)
 		}
 	}
 
@@ -62,11 +76,22 @@ func TestRenderMarkdownAndSARIF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderSARIF failed: %v", err)
 	}
-	var parsed map[string]any
-	if err := json.Unmarshal(sarifBytes, &parsed); err != nil {
-		t.Fatalf("RenderSARIF produced invalid JSON: %v", err)
+	var parsed struct {
+		Version string `json:"version"`
+		Runs    []struct {
+			Results []struct {
+				Level               string            `json:"level"`
+				PartialFingerprints map[string]string `json:"partialFingerprints"`
+			} `json:"results"`
+		} `json:"runs"`
 	}
-	if parsed["version"] != "2.1.0" {
-		t.Fatalf("expected SARIF version 2.1.0, got %v", parsed["version"])
+	if err := json.Unmarshal(sarifBytes, &parsed); err != nil {
+		t.Fatalf("invalid SARIF JSON: %v", err)
+	}
+	if parsed.Version != "2.1.0" || len(parsed.Runs) != 1 || len(parsed.Runs[0].Results) != 2 {
+		t.Fatalf("unexpected SARIF structure: %+v", parsed)
+	}
+	if parsed.Runs[0].Results[0].Level != "error" || parsed.Runs[0].Results[0].PartialFingerprints["aegispay/v1"] != "abc123" {
+		t.Fatalf("expected error level and partialFingerprints on blocking SARIF result: %+v", parsed.Runs[0].Results[0])
 	}
 }
