@@ -1,4 +1,4 @@
-name: CI (aegispay-sec-engine v0.1)
+name: CI (aegispay-sec-engine v0.1.1)
 
 on:
   push:
@@ -9,8 +9,11 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -20,6 +23,8 @@ jobs:
   go-test-and-benchmark:
     name: Go Format, Vet, Zero-Deps & Benchmark Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Harden Runner (egress audit)
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -35,6 +40,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          cache: false
 
       - name: Verify formatting (gofmt) and zero third-party dependencies
         run: |
@@ -47,19 +53,32 @@ jobs:
           fi
           go mod tidy -diff
           if grep -q '^require' go.mod; then
-            echo "ERROR: aegispay-sec-engine v0.1 must stay zero-dependency (stdlib only)" >&2
+            echo "ERROR: aegispay-sec-engine v0.1.1 must stay zero-dependency (stdlib only)" >&2
             exit 1
           fi
 
-      - name: Run go vet and unit/CLI/benchmark suite (-race)
+      - name: Run go vet and unit/CLI/conformance suite (-race)
         run: |
           set -euo pipefail
           go vet ./...
           go test -race -count=1 -v ./...
 
+      - name: Audit workflows with actionlint v1.7.12 and zizmor v1.34.0 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint -color
+
+          curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/zizmor.tar.gz
+          echo "00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50  /tmp/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/zizmor.tar.gz -C /tmp
+          /tmp/zizmor --offline --persona=auditor .github/workflows/
+
   live-interop-and-container:
     name: Live Scanner Interop, Betterleaks v2, govulncheck & Distroless Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Harden Runner (egress audit)
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -76,26 +95,26 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.x"
+          cache: false
 
-      - name: Build sec-engine and verify live interop with govulncheck SARIF & Betterleaks v2 JSON
+      - name: Build sec-engine and verify live interop with govulncheck SARIF (clean + reachable vuln) & Betterleaks v2 JSON
+        env:
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=0.1.0-ci" -o /tmp/sec-engine ./cmd/sec-engine
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=0.1.1+${HEAD_SHA:0:8}" -o /tmp/sec-engine ./cmd/sec-engine
           /tmp/sec-engine version
 
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           go install github.com/betterleaks/betterleaks/v2@v2.0.3
 
           betterleaks config check --config .betterleaks.toml
-
-          # Real live govulncheck SARIF output against this repo
           govulncheck -format sarif ./... > /tmp/real-govuln.sarif
-
-          # Real live Betterleaks v2 JSON output against this repo (clean)
           betterleaks fs . --config .betterleaks.toml --redact -o /tmp/real-bl.json --exit-code 10
 
           cat <<'EOF' > /tmp/manifest-ok.json
           {
+            "schema_version": "1",
             "scanners": [
               {"name": "govulncheck", "mandatory": true, "status": "ok", "exit_code": 0},
               {"name": "betterleaks", "mandatory": true, "status": "ok", "exit_code": 0}
@@ -103,16 +122,19 @@ jobs:
           }
           EOF
 
-          # Dogfood: sec-engine gate MUST parse real live govulncheck SARIF & Betterleaks v2 JSON and PASS (exit 0)
+          # 1) Clean dogfood check -> PASS (exit 0)
           /tmp/sec-engine gate \
             --govulncheck-sarif /tmp/real-govuln.sarif \
             --betterleaks-json /tmp/real-bl.json \
             --scanner-manifest /tmp/manifest-ok.json \
+            --repo miguel-rf/aegispay-sec-engine \
+            --commit "${HEAD_SHA}" \
+            --product pkg:golang/github.com/miguel-rf/aegispay-sec-engine \
             --offline \
             --out-json /tmp/dogfood-gate.json \
             --out-sarif /tmp/dogfood-gate.sarif
 
-          # Also verify real Betterleaks v2 JSON with 1 synthetic secret triggers BLOCK (exit 1)
+          # 2) Live Betterleaks v2 JSON leak -> BLOCK (exit 1)
           tmp_sec_dir="$(mktemp -d)"
           trap 'rm -rf "${tmp_sec_dir}"' EXIT
           cat <<'EOF' > "${tmp_sec_dir}/cfg.toml"
@@ -132,10 +154,38 @@ jobs:
           test "${bl_rc}" -eq 10
           test "${gate_rc}" -eq 1
 
+          # 3) Live govulncheck SARIF with a real reachable Go stdlib vulnerability (go1.27.0) -> MUST BLOCK (exit 1, kills H-1)
+          mkdir -p "${tmp_sec_dir}/vuln-probe"
+          cat <<'EOF' > "${tmp_sec_dir}/vuln-probe/go.mod"
+          module example.com/vuln-probe
+
+          go 1.25.0
+          EOF
+          cat <<'EOF' > "${tmp_sec_dir}/vuln-probe/main.go"
+          package main
+
+          import "net/http"
+
+          func main() {
+          	_ = http.NewServeMux()
+          	_, _ = http.Get("https://example.invalid")
+          }
+          EOF
+          (
+            cd "${tmp_sec_dir}/vuln-probe"
+            GOTOOLCHAIN=go1.27.0 govulncheck -format sarif ./... > "${tmp_sec_dir}/stdlib-vuln.sarif"
+          )
+          set +e
+          /tmp/sec-engine gate --govulncheck-sarif "${tmp_sec_dir}/stdlib-vuln.sarif" --offline
+          stdlib_rc=$?
+          set -e
+          echo "Live go1.27.0 stdlib govulncheck SARIF -> sec-engine_rc=${stdlib_rc} (expected 1 BLOCK)"
+          test "${stdlib_rc}" -eq 1
+
       - name: Build distroless container and assert non-root
         run: |
           set -euo pipefail
-          docker build --build-arg VERSION=0.1.0-ci -t aegispay-sec-engine:ci .
+          docker build --build-arg VERSION=0.1.1-ci -t aegispay-sec-engine:ci .
           img_user="$(docker image inspect aegispay-sec-engine:ci --format '{{.Config.User}}')"
           img_size="$(docker image inspect aegispay-sec-engine:ci --format '{{.Size}}')"
           img_gz="$(docker save aegispay-sec-engine:ci | gzip -c | wc -c | tr -d ' ')"

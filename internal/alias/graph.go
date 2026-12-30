@@ -7,7 +7,7 @@ import (
 	"github.com/miguel-rf/aegispay-sec-engine/internal/model"
 )
 
-// Equivalences maps a vulnerability ID (CVE/GHSA/GO-*) to its exact alias IDs
+// Entry maps a vulnerability ID (CVE/GHSA/GO-*) to its exact alias IDs
 // and separate `Related` references (which are NOT merged as duplicates, e.g. GO-2023-2102 -> related CVE-2023-44487).
 type Entry struct {
 	Aliases []string
@@ -15,7 +15,7 @@ type Entry struct {
 }
 
 // Deduplicate merges vulnerability findings that share any exact identifier (CanonicalID or Alias)
-// on the same package (or when one source omits package metadata, such as govulncheck SARIF).
+// within the same target (e.g. same go.mod), compatible package, and compatible installed version.
 // Non-VULN findings (SECRET, SAST, MISCONFIG) are deduplicated strictly by fingerprint.
 func Deduplicate(findings []model.Finding, external map[string]Entry) []model.Finding {
 	if len(findings) == 0 {
@@ -121,7 +121,7 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 		vulns[i].RelatedIDs = sortedKeys(relSet)
 	}
 
-	// Union-Find over vulnerability findings sharing any exact identifier and compatible package.
+	// Union-Find over vulnerability findings sharing any exact identifier within compatible target/package/version.
 	parent := make([]int, len(vulns))
 	for i := range parent {
 		parent[i] = i
@@ -149,7 +149,7 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 	for i, ids := range expandedIDs {
 		for _, id := range ids {
 			for _, prev := range idToIndices[id] {
-				if packagesCompatible(vulns[prev].Package, vulns[i].Package) {
+				if vulnsMergeable(vulns[prev], vulns[i]) {
 					union(prev, i)
 				}
 			}
@@ -178,6 +178,38 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 	return out
 }
 
+func vulnsMergeable(a, b model.Finding) bool {
+	if !targetsCompatible(a.Target, b.Target) {
+		return false
+	}
+	if !packagesCompatible(a.Package, b.Package) {
+		return false
+	}
+	if !versionsCompatible(a.InstalledVersion, b.InstalledVersion) {
+		return false
+	}
+	return true
+}
+
+// targetsCompatible prevents root `go.mod` reachability (NOT_REACHABLE) from bleeding into `svc/go.mod`.
+func targetsCompatible(t1, t2 string) bool {
+	a := strings.ToLower(strings.TrimSpace(t1))
+	b := strings.ToLower(strings.TrimSpace(t2))
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b
+}
+
+func versionsCompatible(v1, v2 string) bool {
+	a := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v1)), "v")
+	b := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v2)), "v")
+	if a == "" || b == "" {
+		return true
+	}
+	return a == b
+}
+
 func mergeTwoFindings(a, b model.Finding) model.Finding {
 	out := a
 	if model.SeverityRank(b.Severity) > model.SeverityRank(out.Severity) {
@@ -192,6 +224,9 @@ func mergeTwoFindings(a, b model.Finding) model.Finding {
 	if out.Description == "" {
 		out.Description = b.Description
 	}
+	if out.Target == "" {
+		out.Target = b.Target
+	}
 	if out.Package == "" {
 		out.Package = b.Package
 	}
@@ -205,6 +240,9 @@ func mergeTwoFindings(a, b model.Finding) model.Finding {
 		out.Location = b.Location
 		out.StartLine = b.StartLine
 	}
+	if out.SnippetHash == "" {
+		out.SnippetHash = b.SnippetHash
+	}
 	if out.CallStackSample == "" {
 		out.CallStackSample = b.CallStackSample
 	}
@@ -214,6 +252,11 @@ func mergeTwoFindings(a, b model.Finding) model.Finding {
 	if b.EPSSKnown && (!out.EPSSKnown || b.EPSS > out.EPSS) {
 		out.EPSS = b.EPSS
 		out.EPSSKnown = true
+	}
+	if b.RelatedEPSSKnown && (!out.RelatedEPSSKnown || b.RelatedEPSS > out.RelatedEPSS) {
+		out.RelatedEPSS = b.RelatedEPSS
+		out.RelatedEPSSKnown = true
+		out.RelatedEPSSID = b.RelatedEPSSID
 	}
 
 	out.Sources = mergeUniqueSorted(out.Sources, b.Sources)

@@ -1,7 +1,8 @@
 package ingest
 
 import (
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -10,13 +11,14 @@ import (
 )
 
 // ParseSemgrepSARIF parses `semgrep scan --sarif --metrics=off` SARIF 2.1.0 output.
+// Fails closed if any SARIF invocation reports executionSuccessful == false.
 func ParseSemgrepSARIF(path string) ([]model.Finding, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read semgrep sarif %s: %w", path, err)
 	}
 	var doc sarifLog
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := decodeSingleJSON(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse semgrep sarif %s: %w", path, err)
 	}
 	if doc.Version == "" || len(doc.Runs) == 0 {
@@ -25,6 +27,12 @@ func ParseSemgrepSARIF(path string) ([]model.Finding, error) {
 
 	findings := make([]model.Finding, 0)
 	for _, run := range doc.Runs {
+		for _, inv := range run.Invocations {
+			if inv.ExecutionSuccessful != nil && !*inv.ExecutionSuccessful {
+				return nil, fmt.Errorf("semgrep sarif %s reports executionSuccessful=false", path)
+			}
+		}
+
 		ruleMap := make(map[string]sarifRule, len(run.Tool.Driver.Rules))
 		for _, r := range run.Tool.Driver.Rules {
 			ruleMap[r.ID] = r
@@ -40,9 +48,14 @@ func ParseSemgrepSARIF(path string) ([]model.Finding, error) {
 
 			var locPath string
 			var startLine int
+			var snippetHash string
 			if len(res.Locations) > 0 {
-				locPath = strings.TrimSpace(res.Locations[0].PhysicalLocation.ArtifactLocation.URI)
+				locPath = normalizePath(res.Locations[0].PhysicalLocation.ArtifactLocation.URI)
 				startLine = res.Locations[0].PhysicalLocation.Region.StartLine
+				if snippet := strings.TrimSpace(res.Locations[0].PhysicalLocation.Region.Snippet.Text); snippet != "" {
+					sum := sha256.Sum256([]byte(collapseWhitespace(snippet)))
+					snippetHash = hex.EncodeToString(sum[:8])
+				}
 			}
 
 			f := model.Finding{
@@ -51,8 +64,10 @@ func ParseSemgrepSARIF(path string) ([]model.Finding, error) {
 				Severity:     sev,
 				Title:        firstNonEmpty(rule.ShortDescription.Text, ruleID),
 				Description:  firstNonEmpty(res.Message.Text, rule.FullDescription.Text),
+				Target:       locPath,
 				Location:     locPath,
 				StartLine:    startLine,
+				SnippetHash:  snippetHash,
 				RuleID:       ruleID,
 				Sources:      []string{"semgrep"},
 				Reachability: model.ReachabilityReachable, // First-party source code finding
@@ -62,6 +77,10 @@ func ParseSemgrepSARIF(path string) ([]model.Finding, error) {
 		}
 	}
 	return findings, nil
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func resolveSemgrepSeverity(rule sarifRule, res sarifResult) model.Severity {

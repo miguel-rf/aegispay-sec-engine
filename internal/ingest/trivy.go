@@ -1,7 +1,6 @@
 package ingest
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -54,49 +53,44 @@ type trivyMisconfig struct {
 }
 
 // ParseTrivyJSON parses Trivy's native JSON output (`trivy fs --format json` / `trivy image --format json`),
-// preserving structured FixedVersion, CVSS scores, and IaC/Dockerfile misconfigurations.
+// preserving structured FixedVersion, deterministic CVSS v3-over-v2 scores, target scope, and misconfigurations.
 func ParseTrivyJSON(path string) ([]model.Finding, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read trivy json %s: %w", path, err)
 	}
 	var doc trivyReport
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if err := decodeSingleJSON(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse trivy json %s: %w", path, err)
 	}
-	if doc.SchemaVersion == 0 && doc.ArtifactName == "" && doc.Results == nil {
-		return nil, fmt.Errorf("trivy json %s does not look like a valid Trivy report", path)
+	if doc.SchemaVersion < 1 || doc.Results == nil {
+		return nil, fmt.Errorf("trivy json %s missing valid SchemaVersion or Results", path)
 	}
 
 	findings := make([]model.Finding, 0)
 	for _, res := range doc.Results {
+		target := normalizePath(res.Target)
 		for _, v := range res.Vulnerabilities {
 			id := strings.ToUpper(strings.TrimSpace(v.VulnerabilityID))
 			if id == "" {
 				continue
 			}
-			var maxCVSS float64
-			for _, cvss := range v.CVSS {
-				if cvss.V3Score > maxCVSS {
-					maxCVSS = cvss.V3Score
-				} else if cvss.V2Score > maxCVSS {
-					maxCVSS = cvss.V2Score
-				}
-			}
+			score := pickDeterministicCVSS(v.CVSS)
 			f := model.Finding{
 				CanonicalID:      id,
 				Category:         model.CategoryVuln,
 				Severity:         model.NormalizeSeverity(v.Severity),
 				Title:            firstNonEmpty(v.Title, id),
 				Description:      strings.TrimSpace(v.Description),
+				Target:           target,
 				Package:          strings.TrimSpace(v.PkgName),
 				InstalledVersion: strings.TrimSpace(v.InstalledVersion),
 				FixedVersion:     strings.TrimSpace(v.FixedVersion),
-				Location:         strings.TrimSpace(res.Target),
+				Location:         target,
 				RuleID:           id,
 				Sources:          []string{"trivy"},
 				Reachability:     model.ReachabilityUnknown,
-				CVSSScore:        maxCVSS,
+				CVSSScore:        score,
 			}
 			f.Fingerprint = f.ComputeFingerprint()
 			findings = append(findings, f)
@@ -116,7 +110,8 @@ func ParseTrivyJSON(path string) ([]model.Finding, error) {
 				Severity:     model.NormalizeSeverity(m.Severity),
 				Title:        firstNonEmpty(m.Title, id),
 				Description:  strings.TrimSpace(m.Description),
-				Location:     strings.TrimSpace(res.Target),
+				Target:       target,
+				Location:     target,
 				StartLine:    m.CauseMetadata.StartLine,
 				RuleID:       id,
 				Sources:      []string{"trivy-misconfig"},
@@ -128,6 +123,31 @@ func ParseTrivyJSON(path string) ([]model.Finding, error) {
 	}
 
 	return findings, nil
+}
+
+// pickDeterministicCVSS always prefers the highest CVSS v3 score across all providers,
+// falling back to CVSS v2 only when no v3 score is present (independent of map iteration order).
+func pickDeterministicCVSS(cvssMap map[string]trivyCVSSVectorSet) float64 {
+	var maxV3, maxV2 float64
+	for _, c := range cvssMap {
+		if c.V3Score > maxV3 {
+			maxV3 = c.V3Score
+		}
+		if c.V2Score > maxV2 {
+			maxV2 = c.V2Score
+		}
+	}
+	if maxV3 > 0 {
+		return maxV3
+	}
+	return maxV2
+}
+
+func normalizePath(p string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	clean = strings.TrimPrefix(clean, "/src/")
+	clean = strings.TrimPrefix(clean, "./")
+	return clean
 }
 
 func firstNonEmpty(values ...string) string {

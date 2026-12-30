@@ -21,7 +21,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags="-X main.Version=...".
-var Version = "0.1.0-dev"
+var Version = "0.1.1-dev"
 
 const (
 	exitPass  = 0
@@ -43,7 +43,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "gate":
 		return runGate(args[1:], stdout, stderr)
 	case "watch", "assess", "report":
-		fmt.Fprintf(stderr, "subcommand %q is scheduled for Weeks 13-14 (v0.1 currently implements 'gate' and 'version')\n", args[0])
+		fmt.Fprintf(stderr, "subcommand %q is scheduled for Weeks 13-14 (v0.1.1 currently implements 'gate' and 'version')\n", args[0])
 		return exitError
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "aegispay-sec-engine %s\n", Version)
@@ -59,7 +59,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "AegisPay ASPM & Regulatory Security Engine (v0.1)")
+	fmt.Fprintln(w, "AegisPay ASPM & Regulatory Security Engine (v0.1.1)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  sec-engine gate [flags]     Evaluate multi-scanner PR findings against policy, VEX, exceptions & main baseline")
@@ -69,9 +69,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  sec-engine version          Print version")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Exit codes (gate):")
-	fmt.Fprintln(w, "  0  PASS  (no blocking findings and all mandatory scanners healthy)")
-	fmt.Fprintln(w, "  1  BLOCK (blocking security findings or mandatory scanner failure)")
-	fmt.Fprintln(w, "  2  ERROR (invalid CLI flags, unreadable config/policy, or malformed scanner file)")
+	fmt.Fprintln(w, "  0  PASS  (complete evaluation with no blocking findings)")
+	fmt.Fprintln(w, "  1  BLOCK (blocking findings, mandatory scanner failure, or KEV unavailability)")
+	fmt.Fprintln(w, "  2  ERROR (invalid CLI flags, zero scanner inputs, unreadable config/policy, or malformed scanner file)")
 }
 
 func runGate(args []string, stdout, stderr io.Writer) int {
@@ -81,16 +81,21 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 	trivyPath := fs.String("trivy-json", "", "path to Trivy JSON output (vuln + misconfig)")
 	govulnPath := fs.String("govulncheck-sarif", "", "path to govulncheck SARIF output")
 	semgrepPath := fs.String("semgrep-sarif", "", "path to Semgrep SARIF output")
-	betterleaksPath := fs.String("betterleaks-json", "", "path to Betterleaks v2 JSON output")
+	betterleaksPath := fs.String("betterleaks-json", "", "path to Betterleaks v2 working-tree JSON output")
+	betterleaksGitPath := fs.String("betterleaks-git-json", "", "optional path to Betterleaks v2 commit-range JSON output")
 	manifestPath := fs.String("scanner-manifest", "", "path to scanner status manifest JSON (fail-closed check)")
-	policyPath := fs.String("policy", "", "path to ASPM policy JSON (defaults to Blueprint v2.1 policy)")
+	policyPath := fs.String("policy", "", "path to ASPM policy JSON (defaults to hardened v0.1.1 policy)")
 	exceptionsPath := fs.String("exceptions", "", "path to time-boxed exceptions JSON")
-	vexPath := fs.String("vex", "", "path to OpenVEX JSON document")
+	vexPath := fs.String("vex", "", "path to OpenVEX v0.2.0 JSON document")
 	baselinePath := fs.String("baseline", "", "path to main baseline JSON (prior GateReport or fingerprints file)")
 	intelSnapshot := fs.String("intel-snapshot", "", "path to offline KEV/EPSS/OSV snapshot JSON")
 	cacheDir := fs.String("cache-dir", "", "optional disk cache directory for OSV/KEV/EPSS feeds")
 	offline := fs.Bool("offline", false, "disable live network calls to OSV/KEV/EPSS (use snapshot/cache only)")
-	failOnIntelErr := fs.Bool("fail-on-intel-error", false, "exit 2 if live OSV/KEV/EPSS enrichment fails")
+	failOnIntelErr := fs.Bool("fail-on-intel-error", false, "exit 2 if any live OSV/KEV/EPSS feed query fails")
+	productID := fs.String("product", "", "evaluated product identifier (e.g. pkg:golang/github.com/miguel-rf/aegispay-api) required for OpenVEX matching")
+	repoName := fs.String("repo", "", "evaluated repository identifier (for provenance)")
+	commitSHA := fs.String("commit", "", "evaluated commit SHA (for provenance)")
+	rulesRef := fs.String("rules-ref", "", "pinned rules revision (for provenance)")
 	nowOverride := fs.String("now", "", "override UTC evaluation timestamp in RFC3339 (for deterministic tests)")
 	outJSON := fs.String("out-json", "", "write structured GateReport JSON to file")
 	outMD := fs.String("out-md", "", "write Markdown summary to file (e.g. $GITHUB_STEP_SUMMARY)")
@@ -113,7 +118,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 		evalNow = parsed.UTC()
 	}
 
-	cfg, err := policy.LoadConfig(*policyPath)
+	cfg, policyDigest, err := policy.LoadConfigWithDigest(*policyPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "policy error: %v\n", err)
 		return exitError
@@ -143,8 +148,9 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	loadedScanners := make(map[string]bool)
 	var rawFindings []model.Finding
-	load := func(path string, parser func(string) ([]model.Finding, error)) error {
+	load := func(scannerName, path string, parser func(string) ([]model.Finding, error)) error {
 		if strings.TrimSpace(path) == "" {
 			return nil
 		}
@@ -152,40 +158,72 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 		if parseErr != nil {
 			return parseErr
 		}
+		loadedScanners[scannerName] = true
 		rawFindings = append(rawFindings, items...)
 		return nil
 	}
 
-	if err := load(*trivyPath, ingest.ParseTrivyJSON); err != nil {
+	if err := load("trivy", *trivyPath, ingest.ParseTrivyJSON); err != nil {
 		fmt.Fprintf(stderr, "ingest error: %v\n", err)
 		return exitError
 	}
-	if err := load(*govulnPath, ingest.ParseGovulncheckSARIF); err != nil {
+	if err := load("govulncheck", *govulnPath, ingest.ParseGovulncheckSARIF); err != nil {
 		fmt.Fprintf(stderr, "ingest error: %v\n", err)
 		return exitError
 	}
-	if err := load(*semgrepPath, ingest.ParseSemgrepSARIF); err != nil {
+	if err := load("semgrep", *semgrepPath, ingest.ParseSemgrepSARIF); err != nil {
 		fmt.Fprintf(stderr, "ingest error: %v\n", err)
 		return exitError
 	}
-	if err := load(*betterleaksPath, ingest.ParseBetterleaksJSON); err != nil {
+	if err := load("betterleaks", *betterleaksPath, ingest.ParseBetterleaksJSON); err != nil {
+		fmt.Fprintf(stderr, "ingest error: %v\n", err)
+		return exitError
+	}
+	if err := load("betterleaks", *betterleaksGitPath, ingest.ParseBetterleaksGitJSON); err != nil {
 		fmt.Fprintf(stderr, "ingest error: %v\n", err)
 		return exitError
 	}
 
+	// Fail-closed: never emit PASS when zero scanner artifacts were supplied (unless manifest already declares a mandatory failure).
+	if len(loadedScanners) == 0 {
+		hasDeclaredFailure := false
+		for _, st := range scannerStatuses {
+			if st.Mandatory && !strings.EqualFold(st.Status, "ok") {
+				hasDeclaredFailure = true
+				break
+			}
+		}
+		if !hasDeclaredFailure {
+			fmt.Fprintln(stderr, "error: at least one scanner report input (--trivy-json, --govulncheck-sarif, --semgrep-sarif, or --betterleaks-json) is required")
+			return exitError
+		}
+	}
+
 	intelProvider := intel.NewProvider(*cacheDir, *offline)
 	if strings.TrimSpace(*intelSnapshot) != "" {
-		if err := intelProvider.LoadSnapshot(*intelSnapshot); err != nil {
+		if err := intelProvider.LoadSnapshot(*intelSnapshot, evalNow); err != nil {
 			fmt.Fprintf(stderr, "intel snapshot error: %v\n", err)
 			return exitError
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	// 1) Dedicated KEV budget FIRST so large OSV batches can never starve KEV availability.
+	kevCtx, kevCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	kevErr := intelProvider.LoadKEV(kevCtx)
+	kevCancel()
+	if kevErr != nil {
+		fmt.Fprintf(stderr, "warning: CISA KEV unavailable: %v\n", kevErr)
+		if *failOnIntelErr {
+			return exitError
+		}
+	}
 
-	if err := intelProvider.ResolveAliases(ctx, rawFindings); err != nil {
-		fmt.Fprintf(stderr, "warning: OSV alias resolution incomplete: %v\n", err)
+	// 2) Dedicated OSV alias resolution budget.
+	osvCtx, osvCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	osvErr := intelProvider.ResolveAliases(osvCtx, rawFindings)
+	osvCancel()
+	if osvErr != nil {
+		fmt.Fprintf(stderr, "warning: OSV alias resolution incomplete: %v\n", osvErr)
 		if *failOnIntelErr {
 			return exitError
 		}
@@ -193,19 +231,34 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 
 	deduped := alias.Deduplicate(rawFindings, intelProvider.AliasEntries())
 
-	if err := intelProvider.Enrich(ctx, deduped); err != nil {
-		fmt.Fprintf(stderr, "warning: KEV/EPSS enrichment incomplete: %v\n", err)
+	// 3) Dedicated EPSS enrichment budget.
+	epssCtx, epssCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	epssErr := intelProvider.Enrich(epssCtx, deduped)
+	epssCancel()
+	if epssErr != nil {
+		fmt.Fprintf(stderr, "warning: EPSS enrichment incomplete: %v\n", epssErr)
 		if *failOnIntelErr {
 			return exitError
 		}
 	}
 
 	gateReport := policy.Evaluate(policy.EvaluateInput{
-		EngineVersion:   Version,
-		Now:             evalNow,
+		EngineVersion: Version,
+		Now:           evalNow,
+		Provenance: model.Provenance{
+			Repository:   strings.TrimSpace(*repoName),
+			CommitSHA:    strings.TrimSpace(*commitSHA),
+			Product:      strings.TrimSpace(*productID),
+			PolicySHA256: policyDigest,
+			RulesRef:     strings.TrimSpace(*rulesRef),
+		},
 		Config:          cfg,
 		Findings:        deduped,
 		ScannerStatuses: scannerStatuses,
+		LoadedScanners:  loadedScanners,
+		IntelStatuses:   intelProvider.Statuses(),
+		OfflineMode:     *offline,
+		KEVAvailable:    intelProvider.KEVAvailable(),
 		Exceptions:      exceptions,
 		VEXStatements:   vexStatements,
 		Baseline:        baseline,
