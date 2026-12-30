@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Semgrep OSS",
+          "rules": [
+            {
+              "id": "aegispay.go.security.legacy-math-rand",
+              "shortDescription": { "text": "Use crypto/rand instead of math/rand for security-sensitive tokens" },
+              "defaultConfiguration": { "level": "warning" },
+              "properties": { "severity": "MEDIUM" }
+            },
+            {
+              "id": "aegispay.go.security.sql-string-format",
+              "shortDescription": { "text": "Dynamic SQL string formatting risk" },
+              "defaultConfiguration": { "level": "error" },
+              "properties": { "severity": "HIGH" }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "aegispay.go.security.legacy-math-rand",
+          "level": "warning",
+          "message": { "text": "Pre-existing medium SAST debt present in main baseline" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/legacy/id.go" }, "region": { "startLine": 14 } } }]
+        },
+        {
+          "ruleId": "aegispay.go.security.sql-string-format",
+          "level": "error",
+          "message": { "text": "New PR SQL string concatenation in query builder" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/ledger/query.go" }, "region": { "startLine": 88 } } }]
+        }
+      ]
+    }
+  ]
+}

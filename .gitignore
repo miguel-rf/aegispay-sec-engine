@@ -1,0 +1,6 @@
+bin/
+.cache/
+*.out
+*.sarif
+!testdata/**/*.sarif
+.env

@@ -1,0 +1,21 @@
+{
+  "schema_version": "1",
+  "exceptions": [
+    {
+      "id": "EXC-2026-001",
+      "target_id": "CVE-2024-9003",
+      "package": "github.com/example/crit-waived",
+      "owner": "platform-security@aegispay.invalid",
+      "justification": "Upstream patch pending; compensated by strict ingress size and schema guard.",
+      "expires_at": "2027-03-01T00:00:00Z"
+    },
+    {
+      "id": "EXC-2026-002",
+      "target_id": "CVE-2024-9004",
+      "package": "github.com/example/crit-expired",
+      "owner": "platform-security@aegispay.invalid",
+      "justification": "Temporary waiver that has now expired and MUST trigger BLOCK.",
+      "expires_at": "2026-12-01T00:00:00Z"
+    }
+  ]
+}

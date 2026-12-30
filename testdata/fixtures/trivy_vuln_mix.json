@@ -1,0 +1,109 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactName": ".",
+  "Results": [
+    {
+      "Target": "go.mod",
+      "Class": "lang-pkgs",
+      "Type": "gomod",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2023-39325",
+          "PkgName": "golang.org/x/net",
+          "InstalledVersion": "0.16.0",
+          "FixedVersion": "0.17.0",
+          "Title": "HTTP/2 rapid reset can cause excessive work in net/http",
+          "Severity": "HIGH",
+          "CVSS": { "nvd": { "V3Score": 7.5 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9001",
+          "PkgName": "github.com/example/direct-kev-lib",
+          "InstalledVersion": "1.0.0",
+          "FixedVersion": "1.0.1",
+          "Title": "Synthetic direct CISA KEV vulnerability",
+          "Severity": "HIGH",
+          "CVSS": { "nvd": { "V3Score": 8.8 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9002",
+          "PkgName": "github.com/example/crit-unpatched",
+          "InstalledVersion": "0.4.0",
+          "FixedVersion": "",
+          "Title": "Synthetic reachable CRITICAL without upstream patch",
+          "Severity": "CRITICAL",
+          "CVSS": { "nvd": { "V3Score": 9.8 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9003",
+          "PkgName": "github.com/example/crit-waived",
+          "InstalledVersion": "2.0.0",
+          "FixedVersion": "",
+          "Title": "Synthetic reachable CRITICAL covered by active exception",
+          "Severity": "CRITICAL",
+          "CVSS": { "nvd": { "V3Score": 9.1 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9004",
+          "PkgName": "github.com/example/crit-expired",
+          "InstalledVersion": "2.1.0",
+          "FixedVersion": "",
+          "Title": "Synthetic reachable CRITICAL whose exception expired",
+          "Severity": "CRITICAL",
+          "CVSS": { "nvd": { "V3Score": 9.4 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9005",
+          "PkgName": "github.com/example/high-reachable-patched",
+          "InstalledVersion": "1.2.0",
+          "FixedVersion": "1.2.3",
+          "Title": "Synthetic reachable HIGH with patch available",
+          "Severity": "HIGH",
+          "CVSS": { "nvd": { "V3Score": 7.8 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9006",
+          "PkgName": "github.com/example/high-unreachable",
+          "InstalledVersion": "3.0.0",
+          "FixedVersion": "3.0.1",
+          "Title": "Synthetic unreachable HIGH (unused function in module)",
+          "Severity": "HIGH",
+          "CVSS": { "nvd": { "V3Score": 7.5 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9007",
+          "PkgName": "github.com/example/vex-not-affected",
+          "InstalledVersion": "1.0.0",
+          "FixedVersion": "1.1.0",
+          "Title": "Synthetic vulnerability documented as OpenVEX not_affected",
+          "Severity": "CRITICAL",
+          "CVSS": { "nvd": { "V3Score": 9.0 } }
+        },
+        {
+          "VulnerabilityID": "CVE-2024-9008",
+          "PkgName": "libssl3",
+          "InstalledVersion": "3.0.11",
+          "FixedVersion": "",
+          "Title": "Synthetic OS package with elevated EPSS and unknown reachability",
+          "Severity": "MEDIUM",
+          "CVSS": { "nvd": { "V3Score": 6.5 } }
+        }
+      ]
+    },
+    {
+      "Target": "Dockerfile",
+      "Class": "config",
+      "Type": "dockerfile",
+      "Misconfigurations": [
+        {
+          "ID": "DS002",
+          "AVDID": "AVD-DS-0002",
+          "Title": "Specify at least 1 USER command in Dockerfile with non-root user",
+          "Severity": "HIGH",
+          "Status": "PASS",
+          "CauseMetadata": { "StartLine": 25 }
+        }
+      ]
+    }
+  ]
+}

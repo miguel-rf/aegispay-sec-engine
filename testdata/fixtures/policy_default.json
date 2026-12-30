@@ -1,0 +1,16 @@
+{
+  "schema_version": "1",
+  "block_on_secrets": true,
+  "block_on_kev": true,
+  "block_on_related_kev_reachable": true,
+  "block_on_critical_reachable": true,
+  "block_on_critical_unknown_patched": true,
+  "block_on_high_reachable_patched": true,
+  "block_on_high_reachable_unpatched": false,
+  "block_on_sast_high_or_critical": true,
+  "block_on_misconfig_high_or_critical": true,
+  "fail_closed_on_mandatory_scanner": true,
+  "never_baseline_secrets": true,
+  "never_baseline_kev": true,
+  "epss_review_threshold": 0.10
+}

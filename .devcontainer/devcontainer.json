@@ -1,0 +1,13 @@
+{
+  "name": "AegisPay Security Engine (Go Zero-Deps)",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "1.27"
+    },
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "moby": true
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh"
+}

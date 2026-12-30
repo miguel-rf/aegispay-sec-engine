@@ -1,0 +1,146 @@
+name: CI (aegispay-sec-engine v0.1)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  go-test-and-benchmark:
+    name: Go Format, Vet, Zero-Deps & Benchmark Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden Runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Verify formatting (gofmt) and zero third-party dependencies
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "Unformatted files:"
+            echo "${unformatted}"
+            exit 1
+          fi
+          go mod tidy -diff
+          if grep -q '^require' go.mod; then
+            echo "ERROR: aegispay-sec-engine v0.1 must stay zero-dependency (stdlib only)" >&2
+            exit 1
+          fi
+
+      - name: Run go vet and unit/CLI/benchmark suite (-race)
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 -v ./...
+
+  live-interop-and-container:
+    name: Live Scanner Interop, Betterleaks v2, govulncheck & Distroless Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden Runner (egress audit)
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      - name: Build sec-engine and verify live interop with govulncheck SARIF & Betterleaks v2 JSON
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=0.1.0-ci" -o /tmp/sec-engine ./cmd/sec-engine
+          /tmp/sec-engine version
+
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install github.com/betterleaks/betterleaks/v2@v2.0.3
+
+          betterleaks config check --config .betterleaks.toml
+
+          # Real live govulncheck SARIF output against this repo
+          govulncheck -format sarif ./... > /tmp/real-govuln.sarif
+
+          # Real live Betterleaks v2 JSON output against this repo (clean)
+          betterleaks fs . --config .betterleaks.toml --redact -o /tmp/real-bl.json --exit-code 10
+
+          cat <<'EOF' > /tmp/manifest-ok.json
+          {
+            "scanners": [
+              {"name": "govulncheck", "mandatory": true, "status": "ok", "exit_code": 0},
+              {"name": "betterleaks", "mandatory": true, "status": "ok", "exit_code": 0}
+            ]
+          }
+          EOF
+
+          # Dogfood: sec-engine gate MUST parse real live govulncheck SARIF & Betterleaks v2 JSON and PASS (exit 0)
+          /tmp/sec-engine gate \
+            --govulncheck-sarif /tmp/real-govuln.sarif \
+            --betterleaks-json /tmp/real-bl.json \
+            --scanner-manifest /tmp/manifest-ok.json \
+            --offline \
+            --out-json /tmp/dogfood-gate.json \
+            --out-sarif /tmp/dogfood-gate.sarif
+
+          # Also verify real Betterleaks v2 JSON with 1 synthetic secret triggers BLOCK (exit 1)
+          tmp_sec_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_sec_dir}"' EXIT
+          cat <<'EOF' > "${tmp_sec_dir}/cfg.toml"
+          [[rules]]
+          id = "synthetic-ci-marker"
+          description = "Synthetic secret for live Betterleaks v2 JSON interop"
+          regex = '''AEGIS_LIVE_INTEROP_[0-9]{8}'''
+          EOF
+          printf 'marker = "%s_%s"\n' "AEGIS_LIVE_INTEROP" "87654321" > "${tmp_sec_dir}/leak.txt"
+          set +e
+          betterleaks fs "${tmp_sec_dir}" --config "${tmp_sec_dir}/cfg.toml" --redact -o "${tmp_sec_dir}/bl-leak.json" --exit-code 10
+          bl_rc=$?
+          /tmp/sec-engine gate --betterleaks-json "${tmp_sec_dir}/bl-leak.json" --offline --out-sarif "${tmp_sec_dir}/bl-leak.sarif"
+          gate_rc=$?
+          set -e
+          echo "Live Betterleaks v2 leak interop -> betterleaks_rc=${bl_rc} (expected 10), sec-engine_rc=${gate_rc} (expected 1)"
+          test "${bl_rc}" -eq 10
+          test "${gate_rc}" -eq 1
+
+      - name: Build distroless container and assert non-root
+        run: |
+          set -euo pipefail
+          docker build --build-arg VERSION=0.1.0-ci -t aegispay-sec-engine:ci .
+          img_user="$(docker image inspect aegispay-sec-engine:ci --format '{{.Config.User}}')"
+          img_size="$(docker image inspect aegispay-sec-engine:ci --format '{{.Size}}')"
+          img_gz="$(docker save aegispay-sec-engine:ci | gzip -c | wc -c | tr -d ' ')"
+          echo "Container User=${img_user}"
+          echo "ImageInspectBytes=${img_size}"
+          echo "CompressedTarGzBytes=${img_gz}"
+          test "${img_user}" = "nonroot:nonroot"
+          docker run --rm aegispay-sec-engine:ci version

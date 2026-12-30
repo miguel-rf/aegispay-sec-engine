@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+if ! command -v betterleaks >/dev/null 2>&1; then
+  echo "ERROR: 'betterleaks' is not installed in PATH." >&2
+  echo "Install pinned v2 via: go install github.com/betterleaks/betterleaks/v2@v2.0.3" >&2
+  exit 2
+fi
+
+git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
+  | betterleaks stdin --git-diff --redact --exit-code 10 --config .betterleaks.toml
+pipe_statuses=("${PIPESTATUS[@]}")
+diff_status="${pipe_statuses[0]}"
+scan_status="${pipe_statuses[1]}"
+
+if [ "$diff_status" -ne 0 ]; then
+  echo "ERROR: 'git diff --cached' failed with exit code ${diff_status}; commit blocked (fail-closed)." >&2
+  exit 2
+fi
+
+if [ "$scan_status" -eq 10 ]; then
+  echo "BLOCKED: Betterleaks detected a potential secret in staged changes." >&2
+  exit 1
+elif [ "$scan_status" -ne 0 ]; then
+  echo "ERROR: Betterleaks exited with code ${scan_status} (config or runtime failure; fail-closed)." >&2
+  exit 2
+fi
+
+if command -v go >/dev/null 2>&1; then
+  if git diff --cached --name-only --diff-filter=ACMR | grep -q '\.go$'; then
+    go vet ./...
+  fi
+fi

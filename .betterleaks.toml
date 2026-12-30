@@ -1,0 +1,4 @@
+title = "AegisPay Security Engine Betterleaks v2 Configuration"
+
+[extend]
+useDefault = true

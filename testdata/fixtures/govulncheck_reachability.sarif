@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "govulncheck",
+          "rules": [
+            {
+              "id": "GO-2023-2102",
+              "shortDescription": { "text": "HTTP/2 rapid reset in golang.org/x/net" },
+              "properties": {
+                "aliases": ["CVE-2023-39325", "GHSA-4374-p667-p6c8"],
+                "module": "golang.org/x/net"
+              }
+            },
+            {
+              "id": "GO-2024-9002",
+              "shortDescription": { "text": "Reachable critical without patch" },
+              "properties": {
+                "aliases": ["CVE-2024-9002"],
+                "module": "github.com/example/crit-unpatched"
+              }
+            },
+            {
+              "id": "GO-2024-9003",
+              "shortDescription": { "text": "Reachable critical with active exception" },
+              "properties": {
+                "aliases": ["CVE-2024-9003"],
+                "module": "github.com/example/crit-waived"
+              }
+            },
+            {
+              "id": "GO-2024-9004",
+              "shortDescription": { "text": "Reachable critical with expired exception" },
+              "properties": {
+                "aliases": ["CVE-2024-9004"],
+                "module": "github.com/example/crit-expired"
+              }
+            },
+            {
+              "id": "GO-2024-9005",
+              "shortDescription": { "text": "Reachable high with fix" },
+              "properties": {
+                "aliases": ["CVE-2024-9005"],
+                "module": "github.com/example/high-reachable-patched"
+              }
+            },
+            {
+              "id": "GO-2024-9006",
+              "shortDescription": { "text": "Unreachable high in imported module" },
+              "properties": {
+                "aliases": ["CVE-2024-9006"],
+                "module": "github.com/example/high-unreachable"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "GO-2023-2102",
+          "level": "error",
+          "message": { "text": "Your code calls vulnerable http2.Server.ServeConn (fixed in v0.17.0)" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "cmd/api/main.go" }, "region": { "startLine": 42 } } }],
+          "codeFlows": [{ "threadFlows": [{ "locations": [{ "location": { "message": { "text": "cmd/api.main -> net/http.ListenAndServe -> x/net/http2.ServeConn" } } }] }] }]
+        },
+        {
+          "ruleId": "GO-2024-9002",
+          "level": "error",
+          "message": { "text": "Symbol ParsePacket called" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/net/parser.go" }, "region": { "startLine": 19 } } }],
+          "codeFlows": [{ "threadFlows": [{ "locations": [{ "location": { "message": { "text": "internal/net.Handle -> crit-unpatched.ParsePacket" } } }] }] }]
+        },
+        {
+          "ruleId": "GO-2024-9003",
+          "level": "error",
+          "message": { "text": "Symbol Decode called" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/codec/decode.go" }, "region": { "startLine": 11 } } }]
+        },
+        {
+          "ruleId": "GO-2024-9004",
+          "level": "error",
+          "message": { "text": "Symbol Verify called" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/codec/verify.go" }, "region": { "startLine": 28 } } }]
+        },
+        {
+          "ruleId": "GO-2024-9005",
+          "level": "error",
+          "message": { "text": "Symbol Eval called" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "internal/rules/eval.go" }, "region": { "startLine": 55 } } }]
+        },
+        {
+          "ruleId": "GO-2024-9006",
+          "level": "warning",
+          "message": { "text": "Module github.com/example/high-unreachable is required, vulnerable symbol not called" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "go.mod" }, "region": { "startLine": 1 } } }]
+        }
+      ]
+    }
+  ]
+}
