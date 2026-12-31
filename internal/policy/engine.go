@@ -10,19 +10,20 @@ import (
 
 // EvaluateInput bundles all normalized inputs for a deterministic gate evaluation.
 type EvaluateInput struct {
-	EngineVersion   string
-	Now             time.Time
-	Provenance      model.Provenance
-	Config          Config
-	Findings        []model.Finding
-	ScannerStatuses []model.ScannerStatus
-	LoadedScanners  map[string]bool // Names of scanner artifacts actually parsed (e.g. "trivy", "govulncheck", "semgrep", "betterleaks")
-	IntelStatuses   []model.IntelStatus
-	OfflineMode     bool
-	KEVAvailable    bool
-	Exceptions      []Exception
-	VEXStatements   []VEXStatement
-	Baseline        map[string]struct{}
+	EngineVersion    string
+	Now              time.Time
+	Provenance       model.Provenance
+	Config           Config
+	Findings         []model.Finding
+	ScannerStatuses  []model.ScannerStatus
+	LoadedScanners   map[string]bool // Names of scanner artifacts actually parsed (e.g. "trivy", "govulncheck", "semgrep", "betterleaks")
+	ScannerRawCounts map[string]int  // Raw finding counts per scanner prior to deduplication (for coherence checks)
+	IntelStatuses    []model.IntelStatus
+	OfflineMode      bool
+	KEVAvailable     bool
+	Exceptions       []Exception
+	VEXStatements    []VEXStatement
+	Baseline         map[string]struct{}
 }
 
 // Evaluate applies the AegisPay ASPM monotonic decision engine and returns a deterministic GateReport.
@@ -57,13 +58,14 @@ func Evaluate(in EvaluateInput) model.GateReport {
 		activeExceptions = append(activeExceptions, ex)
 	}
 
-	// Reconcile mandatory/required scanner statuses AND verify their artifacts were actually loaded.
-	mandatoryFailed := checkMandatoryScannerIntegrity(in.Config.RequiredScanners, in.ScannerStatuses, in.LoadedScanners)
-
 	hasVulnFindings := false
+	secretFindings := 0
 	for i, f := range in.Findings {
 		if f.Category == model.CategoryVuln {
 			hasVulnFindings = true
+		}
+		if f.Category == model.CategorySecret {
+			secretFindings++
 		}
 		if f.Fingerprint == "" {
 			f.Fingerprint = f.ComputeFingerprint()
@@ -93,6 +95,9 @@ func Evaluate(in EvaluateInput) model.GateReport {
 		}
 	}
 
+	// Reconcile mandatory/required scanner statuses, artifact presence, and Betterleaks exit_code=10 coherence.
+	mandatoryFailed := checkMandatoryScannerIntegrity(in.Config.RequiredScanners, in.ScannerStatuses, in.LoadedScanners, in.ScannerRawCounts, secretFindings)
+
 	// Fail-closed if running online (or expecting KEV) with vulnerability findings and CISA KEV was unavailable.
 	kevUnavailableFailure := false
 	if in.Config.FailClosedOnKEVUnavailable && !in.OfflineMode && hasVulnFindings && !in.KEVAvailable {
@@ -116,7 +121,7 @@ func Evaluate(in EvaluateInput) model.GateReport {
 	return report
 }
 
-func checkMandatoryScannerIntegrity(required []string, statuses []model.ScannerStatus, loaded map[string]bool) bool {
+func checkMandatoryScannerIntegrity(required []string, statuses []model.ScannerStatus, loaded map[string]bool, rawCounts map[string]int, secretFindings int) bool {
 	byName := make(map[string]model.ScannerStatus, len(statuses))
 	for _, st := range statuses {
 		name := strings.ToLower(strings.TrimSpace(st.Name))
@@ -127,6 +132,16 @@ func checkMandatoryScannerIntegrity(required []string, statuses []model.ScannerS
 			}
 			// If LoadedScanners is tracked, every mandatory scanner marked "ok" MUST have a parsed artifact.
 			if loaded != nil && !loaded[name] {
+				return true
+			}
+		}
+		// Coherence guard: if Betterleaks reported detection (exit_code=10), parsed evidence cannot be zero.
+		if name == "betterleaks" && strings.EqualFold(st.Status, "ok") && st.ExitCode == 10 {
+			if rawCounts != nil {
+				if rawCounts["betterleaks"] == 0 {
+					return true
+				}
+			} else if secretFindings == 0 {
 				return true
 			}
 		}
@@ -172,7 +187,7 @@ func decideFinding(f *model.Finding, cfg Config, evaluatedProduct string, active
 		return
 	}
 
-	// 2. OpenVEX `not_affected` statement (product-bound, latest timestamp, anti-contradiction, never waives KEV unless policy allows).
+	// 2. OpenVEX `not_affected` statement (product-bound, latest timestamp without tie conflict, anti-contradiction, never waives KEV unless policy allows).
 	if f.Category == model.CategoryVuln && (!f.InKEV || cfg.AllowVEXOnKEV) {
 		if st, ok := matchOpenVEX(f, evaluatedProduct, vexList); ok {
 			f.Decision = model.DecisionAllowVEX
@@ -208,8 +223,9 @@ func decideFinding(f *model.Finding, cfg Config, evaluatedProduct string, active
 		}
 	}
 
-	// 5. Pre-existing main baseline (applies only to non-secret, non-KEV findings).
-	if f.InBaseline {
+	// 5. Pre-existing main baseline (applies only to non-secret, non-KEV, and non-reachable-related-KEV findings).
+	relatedKEVReachable := f.RelatedKEV && f.Reachability == model.ReachabilityReachable
+	if f.InBaseline && !(cfg.NeverBaselineKEV && (f.InKEV || relatedKEVReachable)) {
 		f.Decision = model.DecisionAllowBaseline
 		f.DecisionReason = "pre-existing finding present on main baseline"
 		return
@@ -221,9 +237,14 @@ func decideFinding(f *model.Finding, cfg Config, evaluatedProduct string, active
 	case model.CategoryVuln:
 		decideNewVulnerabilityMonotonic(f, cfg)
 	case model.CategorySAST:
-		if (f.Severity == model.SeverityCritical || f.Severity == model.SeverityHigh) && cfg.BlockOnSASTHighOrCritical {
-			f.Decision = model.DecisionBlock
-			f.DecisionReason = fmt.Sprintf("new %s SAST finding in first-party code (%s)", f.Severity, f.RuleID)
+		if f.Severity == model.SeverityCritical || f.Severity == model.SeverityHigh {
+			if cfg.BlockOnSASTHighOrCritical {
+				f.Decision = model.DecisionBlock
+				f.DecisionReason = fmt.Sprintf("new %s SAST finding in first-party code (%s)", f.Severity, f.RuleID)
+			} else {
+				f.Decision = model.DecisionReview
+				f.DecisionReason = fmt.Sprintf("new %s SAST finding in first-party code (%s; blocking disabled in policy)", f.Severity, f.RuleID)
+			}
 		} else if f.Severity == model.SeverityMedium {
 			f.Decision = model.DecisionReview
 			f.DecisionReason = fmt.Sprintf("new MEDIUM SAST finding (%s) queued for review", f.RuleID)
@@ -232,9 +253,14 @@ func decideFinding(f *model.Finding, cfg Config, evaluatedProduct string, active
 			f.DecisionReason = fmt.Sprintf("informational %s SAST finding", f.Severity)
 		}
 	case model.CategoryMisconfig:
-		if (f.Severity == model.SeverityCritical || f.Severity == model.SeverityHigh) && cfg.BlockOnMisconfigHighOrCritical {
-			f.Decision = model.DecisionBlock
-			f.DecisionReason = fmt.Sprintf("new %s infrastructure/container misconfiguration (%s)", f.Severity, f.RuleID)
+		if f.Severity == model.SeverityCritical || f.Severity == model.SeverityHigh {
+			if cfg.BlockOnMisconfigHighOrCritical {
+				f.Decision = model.DecisionBlock
+				f.DecisionReason = fmt.Sprintf("new %s infrastructure/container misconfiguration (%s)", f.Severity, f.RuleID)
+			} else {
+				f.Decision = model.DecisionReview
+				f.DecisionReason = fmt.Sprintf("new %s infrastructure/container misconfiguration (%s; blocking disabled in policy)", f.Severity, f.RuleID)
+			}
 		} else if f.Severity == model.SeverityMedium {
 			f.Decision = model.DecisionReview
 			f.DecisionReason = fmt.Sprintf("new MEDIUM misconfiguration (%s) queued for review", f.RuleID)
@@ -250,7 +276,8 @@ func decideFinding(f *model.Finding, cfg Config, evaluatedProduct string, active
 
 // decideNewVulnerabilityMonotonic evaluates every independent vulnerability rule and retains
 // the strictest decision (BLOCK > REVIEW > ALLOW_INFO) so an additional risk signal (e.g. RelatedKEV
-// or elevated EPSS) can NEVER downgrade an existing BLOCK to REVIEW.
+// or elevated EPSS) can NEVER downgrade an existing BLOCK to REVIEW, and disabling a block toggle
+// yields REVIEW instead of silent ALLOW_INFO.
 func decideNewVulnerabilityMonotonic(f *model.Finding, cfg Config) {
 	hasPatch := strings.TrimSpace(f.FixedVersion) != ""
 
@@ -270,6 +297,19 @@ func decideNewVulnerabilityMonotonic(f *model.Finding, cfg Config) {
 		}
 	}
 
+	orReview := func(block bool, reason string) {
+		if block {
+			addSignal(model.DecisionBlock, reason)
+		} else {
+			addSignal(model.DecisionReview, reason+" (blocking disabled in policy)")
+		}
+	}
+
+	// Signal 0: Direct KEV when BlockOnKEV was switched off in policy still requires REVIEW.
+	if f.InKEV {
+		orReview(cfg.BlockOnKEV, fmt.Sprintf("applicable vulnerability in CISA KEV catalog (reachability=%s)", f.Reachability))
+	}
+
 	// Signal A: Related CISA KEV via OSV related graph (e.g. GO-2023-2102 / CVE-2023-39325 -> CVE-2023-44487).
 	if f.RelatedKEV {
 		if f.Reachability == model.ReachabilityReachable && cfg.BlockOnRelatedKEVReachable {
@@ -282,25 +322,21 @@ func decideNewVulnerabilityMonotonic(f *model.Finding, cfg Config) {
 	// Signal B: Severity x Reachability x Patch matrix.
 	switch {
 	case f.Severity == model.SeverityUnknown && f.Reachability == model.ReachabilityReachable:
-		if cfg.BlockOnReachableUnknownSeverity {
-			if hasPatch {
-				addSignal(model.DecisionBlock, fmt.Sprintf("reachable vulnerability with unknown severity (fail-closed; fix available %s)", f.FixedVersion))
-			} else {
-				addSignal(model.DecisionBlock, "reachable vulnerability with unknown severity (fail-closed; upgrade toolchain/module or add exception)")
-			}
-		} else {
-			addSignal(model.DecisionReview, "reachable vulnerability with unknown severity requires human triage")
-		}
-
-	case f.Severity == model.SeverityCritical && f.Reachability == model.ReachabilityReachable && cfg.BlockOnCriticalReachable:
 		if hasPatch {
-			addSignal(model.DecisionBlock, fmt.Sprintf("reachable CRITICAL vulnerability with fix available (%s)", f.FixedVersion))
+			orReview(cfg.BlockOnReachableUnknownSeverity, fmt.Sprintf("reachable vulnerability with unknown severity (fail-closed; fix available %s)", f.FixedVersion))
 		} else {
-			addSignal(model.DecisionBlock, "reachable CRITICAL vulnerability with no patch available (requires fix or time-boxed exception)")
+			orReview(cfg.BlockOnReachableUnknownSeverity, "reachable vulnerability with unknown severity (fail-closed; upgrade toolchain/module or add exception)")
 		}
 
-	case f.Severity == model.SeverityHigh && f.Reachability == model.ReachabilityReachable && hasPatch && cfg.BlockOnHighReachablePatched:
-		addSignal(model.DecisionBlock, fmt.Sprintf("reachable HIGH vulnerability with fix available (%s)", f.FixedVersion))
+	case f.Severity == model.SeverityCritical && f.Reachability == model.ReachabilityReachable:
+		if hasPatch {
+			orReview(cfg.BlockOnCriticalReachable, fmt.Sprintf("reachable CRITICAL vulnerability with fix available (%s)", f.FixedVersion))
+		} else {
+			orReview(cfg.BlockOnCriticalReachable, "reachable CRITICAL vulnerability with no patch available (requires fix or time-boxed exception)")
+		}
+
+	case f.Severity == model.SeverityHigh && f.Reachability == model.ReachabilityReachable && hasPatch:
+		orReview(cfg.BlockOnHighReachablePatched, fmt.Sprintf("reachable HIGH vulnerability with fix available (%s)", f.FixedVersion))
 
 	case f.Severity == model.SeverityHigh && f.Reachability == model.ReachabilityReachable && !hasPatch:
 		if cfg.BlockOnHighReachableUnpatched {
@@ -309,8 +345,8 @@ func decideNewVulnerabilityMonotonic(f *model.Finding, cfg Config) {
 			addSignal(model.DecisionReview, "reachable HIGH vulnerability with no upstream patch yet; review compensating controls")
 		}
 
-	case f.Severity == model.SeverityCritical && f.Reachability == model.ReachabilityUnknown && hasPatch && cfg.BlockOnCriticalUnknownPatched:
-		addSignal(model.DecisionBlock, fmt.Sprintf("CRITICAL vulnerability with unknown reachability and fix available (%s)", f.FixedVersion))
+	case f.Severity == model.SeverityCritical && f.Reachability == model.ReachabilityUnknown && hasPatch:
+		orReview(cfg.BlockOnCriticalUnknownPatched, fmt.Sprintf("CRITICAL vulnerability with unknown reachability and fix available (%s)", f.FixedVersion))
 
 	case f.Severity == model.SeverityCritical && f.Reachability == model.ReachabilityUnknown && !hasPatch:
 		addSignal(model.DecisionReview, "CRITICAL vulnerability with unknown reachability and no patch; review exposure")
@@ -345,9 +381,10 @@ func decideNewVulnerabilityMonotonic(f *model.Finding, cfg Config) {
 
 func matchException(f *model.Finding, exceptions []Exception) (Exception, bool) {
 	ids := f.AllIdentifiers()
+	findingLoc := strings.TrimPrefix(strings.TrimSpace(f.Location), "./")
 	for _, ex := range exceptions {
 		if f.Category == model.CategorySecret {
-			// Secret waivers MUST match the exact concrete finding fingerprint (never a broad rule_id).
+			// Secret waivers MUST match the exact concrete finding fingerprint (bound to secret value hash).
 			if ex.AllowSecret && strings.EqualFold(ex.TargetID, f.Fingerprint) {
 				return ex, true
 			}
@@ -356,10 +393,20 @@ func matchException(f *model.Finding, exceptions []Exception) (Exception, bool) 
 		if ex.Package != "" && !strings.EqualFold(strings.TrimSpace(ex.Package), strings.TrimSpace(f.Package)) {
 			continue
 		}
-		target := strings.ToUpper(ex.TargetID)
-		if strings.EqualFold(ex.TargetID, f.Fingerprint) || strings.EqualFold(ex.TargetID, f.RuleID) {
+		if strings.EqualFold(ex.TargetID, f.Fingerprint) {
 			return ex, true
 		}
+		// SAST / misconfig rule-level waivers MUST bind explicitly to a file path (never repo-wide).
+		if f.Category == model.CategorySAST || f.Category == model.CategoryMisconfig {
+			exPath := strings.TrimPrefix(strings.TrimSpace(ex.Path), "./")
+			if exPath == "" || !strings.EqualFold(exPath, findingLoc) {
+				continue
+			}
+		}
+		if strings.EqualFold(ex.TargetID, f.RuleID) {
+			return ex, true
+		}
+		target := strings.ToUpper(ex.TargetID)
 		for _, id := range ids {
 			if id == target {
 				return ex, true
@@ -370,7 +417,7 @@ func matchException(f *model.Finding, exceptions []Exception) (Exception, bool) 
 }
 
 // matchOpenVEX enforces strict product binding, resolves the latest statement by timestamp
-// (so a newer `affected` invalidates an older `not_affected`), and rejects justifications that
+// (refusing to waive on ambiguous same-timestamp status conflicts), and rejects justifications that
 // directly contradict static proof of reachability from govulncheck.
 func matchOpenVEX(f *model.Finding, evaluatedProduct string, statements []VEXStatement) (VEXStatement, bool) {
 	prod := strings.TrimSpace(evaluatedProduct)
@@ -380,21 +427,25 @@ func matchOpenVEX(f *model.Finding, evaluatedProduct string, statements []VEXSta
 
 	ids := f.AllIdentifiers()
 	var (
-		hasMatch bool
-		latest   VEXStatement
+		hasMatch       bool
+		hasTieConflict bool
+		latest         VEXStatement
 	)
 
 	for _, st := range statements {
 		if !vexMatchesProduct(st, prod) || !vexMatchesVuln(st, ids) {
 			continue
 		}
-		if !hasMatch || !st.parsedTimestamp.Before(latest.parsedTimestamp) {
+		if !hasMatch || st.parsedTimestamp.After(latest.parsedTimestamp) {
 			latest = st
 			hasMatch = true
+			hasTieConflict = false
+		} else if st.parsedTimestamp.Equal(latest.parsedTimestamp) && st.Status != latest.Status {
+			hasTieConflict = true
 		}
 	}
 
-	if !hasMatch || latest.Status != "not_affected" {
+	if !hasMatch || hasTieConflict || latest.Status != "not_affected" {
 		return VEXStatement{}, false
 	}
 

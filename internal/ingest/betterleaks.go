@@ -20,7 +20,12 @@ type betterleaksV2Finding struct {
 	Confidence  string `json:"confidence"`
 	Fingerprint string `json:"fingerprint"`
 	StartLine   int    `json:"start_line"`
-	Location    struct {
+
+	Match struct {
+		Fingerprint string `json:"fingerprint"` // secret value fingerprint (Betterleaks v2)
+	} `json:"match"`
+
+	Location struct {
 		Path      string `json:"path"`
 		StartLine int    `json:"start_line"`
 		Line      int    `json:"line"`
@@ -79,6 +84,7 @@ func parseBetterleaksWithSource(path, sourceName string) ([]model.Finding, error
 			Target:       loc,
 			Location:     loc,
 			StartLine:    line,
+			ValueHash:    firstNonEmpty(bf.Match.Fingerprint, bf.Fingerprint),
 			RuleID:       ruleID,
 			Sources:      []string{sourceName},
 			Reachability: model.ReachabilityReachable,

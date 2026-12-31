@@ -117,6 +117,7 @@ type Exception struct {
 	ID            string `json:"id"`
 	TargetID      string `json:"target_id"` // Vulnerability ID (CVE/GHSA/GO), rule_id, or exact finding fingerprint
 	Package       string `json:"package,omitempty"`
+	Path          string `json:"path,omitempty"` // required when target_id is a SAST/misconfig rule_id
 	Owner         string `json:"owner"`
 	Justification string `json:"justification"`
 	ExpiresAt     string `json:"expires_at"` // RFC3339 timestamp (exclusive expiry: now >= expires_at is expired)
@@ -152,6 +153,7 @@ func LoadExceptions(path string) ([]Exception, error) {
 		ex := &doc.Exceptions[i]
 		ex.ID = strings.TrimSpace(ex.ID)
 		ex.TargetID = strings.TrimSpace(ex.TargetID)
+		ex.Path = strings.TrimPrefix(strings.TrimSpace(ex.Path), "./")
 		ex.Owner = strings.TrimSpace(ex.Owner)
 		ex.Justification = strings.TrimSpace(ex.Justification)
 		if ex.ID == "" || ex.TargetID == "" || ex.Owner == "" || ex.Justification == "" {

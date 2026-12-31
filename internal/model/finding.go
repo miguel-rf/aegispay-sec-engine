@@ -126,6 +126,7 @@ type Finding struct {
 	Location         string       `json:"location,omitempty"`
 	StartLine        int          `json:"start_line,omitempty"`
 	SnippetHash      string       `json:"snippet_hash,omitempty"`
+	ValueHash        string       `json:"-"` // secret value fingerprint; never serialized
 	RuleID           string       `json:"rule_id,omitempty"`
 	Sources          []string     `json:"sources"`
 	Aliases          []string     `json:"aliases,omitempty"`
@@ -177,13 +178,27 @@ func (f *Finding) ComputeFingerprint() string {
 	var raw string
 	switch f.Category {
 	case CategoryVuln:
-		raw = fmt.Sprintf("vuln|%s|%s|%s",
-			strings.ToUpper(strings.TrimSpace(f.CanonicalID)),
-			strings.ToLower(strings.TrimSpace(f.Package)),
-			strings.ToLower(strings.TrimSpace(f.Target)),
-		)
+		ver := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(f.InstalledVersion)), "v")
+		if ver != "" {
+			raw = fmt.Sprintf("vuln|%s|%s|%s|%s",
+				strings.ToUpper(strings.TrimSpace(f.CanonicalID)),
+				strings.ToLower(strings.TrimSpace(f.Package)),
+				strings.ToLower(strings.TrimSpace(f.Target)),
+				ver,
+			)
+		} else {
+			raw = fmt.Sprintf("vuln|%s|%s|%s",
+				strings.ToUpper(strings.TrimSpace(f.CanonicalID)),
+				strings.ToLower(strings.TrimSpace(f.Package)),
+				strings.ToLower(strings.TrimSpace(f.Target)),
+			)
+		}
 	case CategorySecret:
-		raw = fmt.Sprintf("secret|%s|%s|%d", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), f.StartLine)
+		if strings.TrimSpace(f.ValueHash) != "" {
+			raw = fmt.Sprintf("secret|%s|%s|%s", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), strings.TrimSpace(f.ValueHash))
+		} else {
+			raw = fmt.Sprintf("secret|%s|%s|%d", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), f.StartLine)
+		}
 	case CategorySAST:
 		if strings.TrimSpace(f.SnippetHash) != "" {
 			raw = fmt.Sprintf("sast|%s|%s|%s", strings.ToLower(strings.TrimSpace(f.RuleID)), strings.TrimSpace(f.Location), strings.TrimSpace(f.SnippetHash))

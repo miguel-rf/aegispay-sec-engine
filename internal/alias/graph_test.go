@@ -93,3 +93,68 @@ func TestDeduplicateDoesNotBleedRootNotReachableIntoSubmoduleOrDistinctVersions(
 		}
 	}
 }
+
+// TestDeduplicatePreservesDistinctVersionsAcrossAllPermutationsWithVersionlessObservation covers ChatGPT 3.C:
+// a version-less govulncheck observation on the same target must never transitively collapse two distinct
+// installed versions (1.59.0 and 1.60.0), regardless of input ordering.
+func TestDeduplicatePreservesDistinctVersionsAcrossAllPermutationsWithVersionlessObservation(t *testing.T) {
+	v159 := model.Finding{
+		CanonicalID:      "CVE-2026-33186",
+		Category:         model.CategoryVuln,
+		Severity:         model.SeverityCritical,
+		Target:           "svc/go.mod",
+		Package:          "google.golang.org/grpc",
+		InstalledVersion: "1.59.0",
+		FixedVersion:     "1.65.0",
+		Sources:          []string{"trivy"},
+		Reachability:     model.ReachabilityUnknown,
+	}
+	v160 := model.Finding{
+		CanonicalID:      "CVE-2026-33186",
+		Category:         model.CategoryVuln,
+		Severity:         model.SeverityCritical,
+		Target:           "svc/go.mod",
+		Package:          "google.golang.org/grpc",
+		InstalledVersion: "1.60.0",
+		FixedVersion:     "1.65.0",
+		Sources:          []string{"trivy"},
+		Reachability:     model.ReachabilityUnknown,
+	}
+	vless := model.Finding{
+		CanonicalID:  "GO-2026-33186",
+		Aliases:      []string{"CVE-2026-33186"},
+		Category:     model.CategoryVuln,
+		Target:       "svc/go.mod",
+		Package:      "google.golang.org/grpc",
+		Sources:      []string{"govulncheck"},
+		Reachability: model.ReachabilityReachable,
+	}
+
+	perms := [][]model.Finding{
+		{v159, v160, vless},
+		{v159, vless, v160},
+		{v160, v159, vless},
+		{v160, vless, v159},
+		{vless, v159, v160},
+		{vless, v160, v159},
+	}
+
+	for idx, p := range perms {
+		got := Deduplicate(p, nil)
+		if len(got) != 3 {
+			t.Fatalf("perm %d: expected 3 separate findings (1.59.0, 1.60.0, ambiguous versionless), got %d: %+v", idx, len(got), got)
+		}
+		versions := map[string]bool{}
+		fps := map[string]bool{}
+		for _, f := range got {
+			versions[f.InstalledVersion] = true
+			fps[f.Fingerprint] = true
+		}
+		if !versions["1.59.0"] || !versions["1.60.0"] || !versions[""] {
+			t.Fatalf("perm %d: lost distinct version identity: %+v", idx, versions)
+		}
+		if len(fps) != 3 {
+			t.Fatalf("perm %d: expected 3 distinct fingerprints across installations, got %d", idx, len(fps))
+		}
+	}
+}

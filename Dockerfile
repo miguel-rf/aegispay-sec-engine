@@ -8,7 +8,7 @@ COPY go.mod ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-ARG VERSION=0.1.0-dev
+ARG VERSION=0.1.2-dev
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /out/sec-engine ./cmd/sec-engine
 

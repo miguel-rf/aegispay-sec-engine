@@ -409,10 +409,11 @@ func TestPolicyConformanceSuite(t *testing.T) {
 		StartLine: 3,
 	}
 	directKEV := model.Finding{
-		Category:    model.CategoryVuln,
-		CanonicalID: "CVE-2024-9001",
-		Package:     "github.com/example/direct-kev-lib",
-		Target:      "go.mod",
+		Category:         model.CategoryVuln,
+		CanonicalID:      "CVE-2024-9001",
+		Package:          "github.com/example/direct-kev-lib",
+		InstalledVersion: "1.0.0",
+		Target:           "go.mod",
 	}
 	baseline := map[string]struct{}{
 		legacySAST.ComputeFingerprint():   {},
@@ -445,7 +446,7 @@ func TestPolicyConformanceSuite(t *testing.T) {
 	}
 
 	rep := Evaluate(EvaluateInput{
-		EngineVersion: "0.1.1-test",
+		EngineVersion: "0.1.2-test",
 		Now:           evalTime,
 		Provenance:    model.Provenance{Product: "pkg:golang/github.com/miguel-rf/aegispay-api"},
 		Config:        cfg,
