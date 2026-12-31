@@ -113,8 +113,8 @@ func ParseGovulncheckSARIF(path string) ([]model.Finding, error) {
 	if err := decodeSingleJSON(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse govulncheck sarif %s: %w", path, err)
 	}
-	if doc.Version == "" || len(doc.Runs) == 0 {
-		return nil, fmt.Errorf("govulncheck sarif %s missing version or runs", path)
+	if strings.TrimSpace(doc.Version) != "2.1.0" || len(doc.Runs) == 0 {
+		return nil, fmt.Errorf("govulncheck sarif %s missing SARIF 2.1.0 version or runs", path)
 	}
 
 	findings := make([]model.Finding, 0)

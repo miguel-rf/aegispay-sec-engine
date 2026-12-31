@@ -21,7 +21,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags="-X main.Version=...".
-var Version = "0.1.1-dev"
+var Version = "0.1.2-dev"
 
 const (
 	exitPass  = 0
@@ -43,7 +43,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "gate":
 		return runGate(args[1:], stdout, stderr)
 	case "watch", "assess", "report":
-		fmt.Fprintf(stderr, "subcommand %q is scheduled for Weeks 13-14 (v0.1.1 currently implements 'gate' and 'version')\n", args[0])
+		fmt.Fprintf(stderr, "subcommand %q is scheduled for Weeks 13-14 (v0.1.2 currently implements 'gate' and 'version')\n", args[0])
 		return exitError
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "aegispay-sec-engine %s\n", Version)
@@ -59,7 +59,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "AegisPay ASPM & Regulatory Security Engine (v0.1.1)")
+	fmt.Fprintln(w, "AegisPay ASPM & Regulatory Security Engine (v0.1.2)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  sec-engine gate [flags]     Evaluate multi-scanner PR findings against policy, VEX, exceptions & main baseline")
@@ -84,7 +84,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 	betterleaksPath := fs.String("betterleaks-json", "", "path to Betterleaks v2 working-tree JSON output")
 	betterleaksGitPath := fs.String("betterleaks-git-json", "", "optional path to Betterleaks v2 commit-range JSON output")
 	manifestPath := fs.String("scanner-manifest", "", "path to scanner status manifest JSON (fail-closed check)")
-	policyPath := fs.String("policy", "", "path to ASPM policy JSON (defaults to hardened v0.1.1 policy)")
+	policyPath := fs.String("policy", "", "path to ASPM policy JSON (defaults to hardened v0.1.2 policy)")
 	exceptionsPath := fs.String("exceptions", "", "path to time-boxed exceptions JSON")
 	vexPath := fs.String("vex", "", "path to OpenVEX v0.2.0 JSON document")
 	baselinePath := fs.String("baseline", "", "path to main baseline JSON (prior GateReport or fingerprints file)")
@@ -149,6 +149,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 	}
 
 	loadedScanners := make(map[string]bool)
+	scannerRawCounts := make(map[string]int)
 	var rawFindings []model.Finding
 	load := func(scannerName, path string, parser func(string) ([]model.Finding, error)) error {
 		if strings.TrimSpace(path) == "" {
@@ -159,6 +160,7 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 			return parseErr
 		}
 		loadedScanners[scannerName] = true
+		scannerRawCounts[scannerName] += len(items)
 		rawFindings = append(rawFindings, items...)
 		return nil
 	}
@@ -252,16 +254,17 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 			PolicySHA256: policyDigest,
 			RulesRef:     strings.TrimSpace(*rulesRef),
 		},
-		Config:          cfg,
-		Findings:        deduped,
-		ScannerStatuses: scannerStatuses,
-		LoadedScanners:  loadedScanners,
-		IntelStatuses:   intelProvider.Statuses(),
-		OfflineMode:     *offline,
-		KEVAvailable:    intelProvider.KEVAvailable(),
-		Exceptions:      exceptions,
-		VEXStatements:   vexStatements,
-		Baseline:        baseline,
+		Config:           cfg,
+		Findings:         deduped,
+		ScannerStatuses:  scannerStatuses,
+		LoadedScanners:   loadedScanners,
+		ScannerRawCounts: scannerRawCounts,
+		IntelStatuses:    intelProvider.Statuses(),
+		OfflineMode:      *offline,
+		KEVAvailable:     intelProvider.KEVAvailable(),
+		Exceptions:       exceptions,
+		VEXStatements:    vexStatements,
+		Baseline:         baseline,
 	})
 
 	md := report.RenderMarkdown(gateReport)

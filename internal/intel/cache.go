@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,12 +40,13 @@ type Snapshot struct {
 	OSV       map[string]OSVReference `json:"osv"`
 }
 
-// OSVReference stores exact aliases, related IDs, and optional severity/fixed hints from OSV.
+// OSVReference stores exact aliases, related IDs, optional severity, and per-package fixed versions from OSV.
 type OSVReference struct {
-	Aliases      []string `json:"aliases,omitempty"`
-	Related      []string `json:"related,omitempty"`
-	Severity     string   `json:"severity,omitempty"`
-	FixedVersion string   `json:"fixed_version,omitempty"`
+	Aliases      []string            `json:"aliases,omitempty"`
+	Related      []string            `json:"related,omitempty"`
+	Severity     string              `json:"severity,omitempty"`
+	FixedVersion string              `json:"fixed_version,omitempty"`
+	PackageFixes map[string][]string `json:"package_fixes,omitempty"`
 }
 
 // Provider enriches findings with KEV, EPSS, and OSV data using offline snapshots, disk cache, or live feeds.
@@ -190,6 +193,8 @@ func (p *Provider) LoadKEV(ctx context.Context) error {
 }
 
 // ResolveAliases fetches OSV metadata (using disk cache when fresh) for vulnerability IDs not already known.
+// GO-* identifiers are prioritized before other IDs so Go stdlib/module reachability & related KEV links
+// are resolved first. Any truncation beyond maxLiveOSVQueries is explicitly reported as Status="partial".
 // HTTP 404 responses are normal misses (ID not indexed in OSV) and do not degrade status.
 func (p *Provider) ResolveAliases(ctx context.Context, findings []model.Finding) error {
 	if p.Offline {
@@ -198,43 +203,57 @@ func (p *Provider) ResolveAliases(ctx context.Context, findings []model.Finding)
 		}
 		return nil
 	}
+
+	var ids []string
+	for _, f := range findings {
+		if f.Category == model.CategoryVuln {
+			ids = append(ids, f.AllIdentifiers()...)
+		}
+	}
+	sort.SliceStable(ids, func(i, j int) bool {
+		return strings.HasPrefix(norm(ids[i]), "GO-") && !strings.HasPrefix(norm(ids[j]), "GO-")
+	})
+
 	var errs []error
 	seen := make(map[string]struct{})
-	queried := 0
-	for _, f := range findings {
-		if f.Category != model.CategoryVuln {
+	queried, skipped := 0, 0
+	for _, id := range ids {
+		n := norm(id)
+		if n == "" {
 			continue
 		}
-		for _, id := range f.AllIdentifiers() {
-			n := norm(id)
-			if n == "" {
-				continue
-			}
-			if _, ok := seen[n]; ok {
-				continue
-			}
-			seen[n] = struct{}{}
-			if _, already := p.osvMap[n]; already {
-				continue
-			}
-			if queried >= maxLiveOSVQueries {
-				break
-			}
-			queried++
-			ref, err := p.fetchOSV(ctx, n)
-			if errors.Is(err, errNotFoundInFeed) {
-				continue
-			}
-			if err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			p.osvMap[n] = ref
+		if _, ok := seen[n]; ok {
+			continue
 		}
+		seen[n] = struct{}{}
+		if _, already := p.osvMap[n]; already {
+			continue
+		}
+		if queried >= maxLiveOSVQueries {
+			skipped++
+			continue
+		}
+		queried++
+		ref, err := p.fetchOSV(ctx, n)
+		if errors.Is(err, errNotFoundInFeed) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		p.osvMap[n] = ref
 	}
 
 	if len(errs) > 0 {
 		p.osvStatus = model.IntelStatus{Source: "osv", Status: "unavailable", Entries: len(p.osvMap), Error: errors.Join(errs...).Error()}
+	} else if skipped > 0 {
+		p.osvStatus = model.IntelStatus{
+			Source:  "osv",
+			Status:  "partial",
+			Entries: len(p.osvMap),
+			Error:   fmt.Sprintf("%d identifiers not queried (limit %d)", skipped, maxLiveOSVQueries),
+		}
 	} else if !p.snapshotLoaded {
 		p.osvStatus = model.IntelStatus{Source: "osv", Status: "ok", Entries: len(p.osvMap)}
 	}
@@ -242,7 +261,7 @@ func (p *Provider) ResolveAliases(ctx context.Context, findings []model.Finding)
 }
 
 // Enrich annotates deduplicated vulnerability findings with KEV, RelatedKEV, direct EPSS,
-// separate RelatedEPSS, and OSV severity/fixed_version hints.
+// separate RelatedEPSS, and package-matched OSV severity/fixed_version hints.
 func (p *Provider) Enrich(ctx context.Context, findings []model.Finding) error {
 	var errs []error
 	if !p.Offline {
@@ -280,8 +299,10 @@ func (p *Provider) Enrich(ctx context.Context, findings []model.Finding) error {
 				if findings[i].Severity == model.SeverityUnknown && ref.Severity != "" {
 					findings[i].Severity = model.NormalizeSeverity(ref.Severity)
 				}
-				if findings[i].FixedVersion == "" && ref.FixedVersion != "" {
-					findings[i].FixedVersion = ref.FixedVersion
+				if findings[i].FixedVersion == "" {
+					if resolved := resolveOSVFixedVersion(ref, findings[i].Package); resolved != "" {
+						findings[i].FixedVersion = resolved
+					}
 				}
 			}
 		}
@@ -308,6 +329,81 @@ func (p *Provider) Enrich(ctx context.Context, findings []model.Finding) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// resolveOSVFixedVersion matches OSV fixed versions strictly to the finding's package so an advisory
+// covering multiple packages never attributes another package's patch to an unpatched component.
+func resolveOSVFixedVersion(ref OSVReference, findingPkg string) string {
+	if len(ref.PackageFixes) == 0 {
+		return strings.TrimSpace(ref.FixedVersion)
+	}
+
+	pkg := strings.ToLower(strings.TrimSpace(findingPkg))
+	if pkg != "" {
+		if vers := ref.PackageFixes[pkg]; len(vers) > 0 {
+			return strings.Join(vers, ", ")
+		}
+		// Match Go stdlib subpackages (e.g. "net/http", "crypto/tls") to OSV's "stdlib" package.
+		if isLikelyGoStdlib(pkg) {
+			if vers := ref.PackageFixes["stdlib"]; len(vers) > 0 {
+				return strings.Join(vers, ", ")
+			}
+		}
+		// Match Go subpackages under a module name (e.g. "golang.org/x/net/http2" -> "golang.org/x/net").
+		var matchedKeys []string
+		for k := range ref.PackageFixes {
+			if k == "" || k == "stdlib" {
+				continue
+			}
+			if strings.HasPrefix(pkg, k+"/") || strings.HasPrefix(k, pkg+"/") {
+				matchedKeys = append(matchedKeys, k)
+			}
+		}
+		if len(matchedKeys) == 1 {
+			return strings.Join(ref.PackageFixes[matchedKeys[0]], ", ")
+		}
+		// Fall back ONLY to an unscoped (empty-package) range entry if present; never borrow another named package's fix.
+		if vers := ref.PackageFixes[""]; len(vers) > 0 {
+			return strings.Join(vers, ", ")
+		}
+		return ""
+	}
+
+	// Finding has no package hint (e.g. govulncheck SARIF without module metadata): list all non-empty packages deterministically.
+	var nonEmptyKeys []string
+	for k, vers := range ref.PackageFixes {
+		if len(vers) > 0 {
+			nonEmptyKeys = append(nonEmptyKeys, k)
+		}
+	}
+	if len(nonEmptyKeys) == 0 {
+		return strings.TrimSpace(ref.FixedVersion)
+	}
+	sort.Strings(nonEmptyKeys)
+	if len(nonEmptyKeys) == 1 {
+		return strings.Join(ref.PackageFixes[nonEmptyKeys[0]], ", ")
+	}
+	parts := make([]string, 0, len(nonEmptyKeys))
+	for _, k := range nonEmptyKeys {
+		list := strings.Join(ref.PackageFixes[k], ", ")
+		if k != "" {
+			list = k + " " + list
+		}
+		parts = append(parts, list)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func isLikelyGoStdlib(pkg string) bool {
+	if pkg == "stdlib" {
+		return true
+	}
+	first := pkg
+	if idx := strings.IndexByte(pkg, '/'); idx >= 0 {
+		first = pkg[:idx]
+	}
+	// Go standard library packages never contain a dot in their first path segment; only match paths with '/' or known stdlib root.
+	return strings.Contains(pkg, "/") && !strings.Contains(first, ".")
 }
 
 func (p *Provider) collectUnknownEPSSCVEs(findings []model.Finding) []string {
@@ -379,10 +475,16 @@ func (p *Provider) parseKEVBytes(raw []byte) error {
 	if len(catalog.Vulnerabilities) == 0 {
 		return errors.New("CISA KEV catalog returned 0 vulnerabilities (unexpected empty feed)")
 	}
+	added := 0
 	for _, v := range catalog.Vulnerabilities {
-		if n := norm(v.CVEID); n != "" {
+		n := norm(v.CVEID)
+		if strings.HasPrefix(n, "CVE-") && len(n) >= 13 {
 			p.kevSet[n] = struct{}{}
+			added++
 		}
+	}
+	if added == 0 {
+		return errors.New("CISA KEV catalog returned 0 usable CVE identifiers")
 	}
 	p.loadedAt = time.Now().UTC()
 	return nil
@@ -458,7 +560,11 @@ func parseOSVBytes(raw []byte) (OSVReference, error) {
 			Severity string `json:"severity"`
 		} `json:"database_specific"`
 		Affected []struct {
+			Package struct {
+				Name string `json:"name"`
+			} `json:"package"`
 			Ranges []struct {
+				Type   string `json:"type"`
 				Events []struct {
 					Fixed string `json:"fixed"`
 				} `json:"events"`
@@ -468,21 +574,30 @@ func parseOSVBytes(raw []byte) (OSVReference, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return OSVReference{}, fmt.Errorf("parse OSV vuln JSON: %w", err)
 	}
-	var fixed string
+
+	// Preserve every non-GIT fixed version grouped strictly by package (all maintenance branches, no Git commit hashes).
+	pkgFixes := make(map[string][]string)
 	for _, a := range doc.Affected {
+		pkgKey := strings.ToLower(strings.TrimSpace(a.Package.Name))
 		for _, r := range a.Ranges {
+			if strings.EqualFold(r.Type, "GIT") {
+				continue
+			}
 			for _, ev := range r.Events {
-				if f := strings.TrimSpace(ev.Fixed); f != "" && fixed == "" {
-					fixed = f
+				f := strings.TrimSpace(ev.Fixed)
+				if f == "" || slices.Contains(pkgFixes[pkgKey], f) {
+					continue
 				}
+				pkgFixes[pkgKey] = append(pkgFixes[pkgKey], f)
 			}
 		}
 	}
+
 	return normalizeOSVRef(OSVReference{
 		Aliases:      doc.Aliases,
 		Related:      doc.Related,
 		Severity:     doc.DatabaseSpecific.Severity,
-		FixedVersion: fixed,
+		PackageFixes: pkgFixes,
 	}), nil
 }
 
@@ -491,7 +606,7 @@ func (p *Provider) httpGet(ctx context.Context, targetURL string) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "aegispay-sec-engine/0.1.1")
+	req.Header.Set("User-Agent", "aegispay-sec-engine/0.1.2")
 	resp, err := p.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -551,6 +666,17 @@ func normalizeOSVRef(ref OSVReference) OSVReference {
 	for _, r := range ref.Related {
 		if n := norm(r); n != "" {
 			out.Related = append(out.Related, n)
+		}
+	}
+	if len(ref.PackageFixes) > 0 {
+		out.PackageFixes = make(map[string][]string, len(ref.PackageFixes))
+		for k, vers := range ref.PackageFixes {
+			key := strings.ToLower(strings.TrimSpace(k))
+			for _, v := range vers {
+				if tv := strings.TrimSpace(v); tv != "" && !slices.Contains(out.PackageFixes[key], tv) {
+					out.PackageFixes[key] = append(out.PackageFixes[key], tv)
+				}
+			}
 		}
 	}
 	return out

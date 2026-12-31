@@ -16,6 +16,9 @@ type Entry struct {
 
 // Deduplicate merges vulnerability findings that share any exact identifier (CanonicalID or Alias)
 // within the same target (e.g. same go.mod), compatible package, and compatible installed version.
+// Concrete installations with distinct installed versions are never transitively merged through a
+// version-less observation (e.g. govulncheck); version-less observations attach only when there is
+// exactly one compatible concrete installation.
 // Non-VULN findings (SECRET, SAST, MISCONFIG) are deduplicated strictly by fingerprint.
 func Deduplicate(findings []model.Finding, external map[string]Entry) []model.Finding {
 	if len(findings) == 0 {
@@ -70,7 +73,6 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 	}
 
 	// Expand each finding's alias set using external OSV/advisory equivalences (exact aliases only).
-	expandedIDs := make([][]string, len(vulns))
 	for i := range vulns {
 		idSet := make(map[string]struct{})
 		relSet := make(map[string]struct{})
@@ -115,19 +117,87 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 		}
 
 		ids := sortedKeys(idSet)
-		expandedIDs[i] = ids
 		vulns[i].CanonicalID = chooseCanonicalID(ids)
 		vulns[i].Aliases = excludeCanonical(ids, vulns[i].CanonicalID)
 		vulns[i].RelatedIDs = sortedKeys(relSet)
 	}
 
-	// Union-Find over vulnerability findings sharing any exact identifier within compatible target/package/version.
-	parent := make([]int, len(vulns))
+	// Split into concrete installations (non-empty InstalledVersion) and version-less observations.
+	var concrete []model.Finding
+	var versionless []model.Finding
+	for _, f := range vulns {
+		if normalizeVersion(f.InstalledVersion) != "" {
+			concrete = append(concrete, f)
+		} else {
+			versionless = append(versionless, f)
+		}
+	}
+
+	// Phase 1: Union-Find strictly over concrete installations (exact version match prevents cross-version collapse).
+	concreteGroups := groupVulns(concrete, true)
+
+	// Phase 2: Union-Find over version-less observations, then attach each ONLY if exactly one concrete group matches.
+	vlessGroups := groupVulns(versionless, false)
+	var unmatchedVless []model.Finding
+	for _, vg := range vlessGroups {
+		vgIDs := vg.AllIdentifiers()
+		var matches []int
+		for gIdx := range concreteGroups {
+			cg := concreteGroups[gIdx]
+			if !targetsCompatible(cg.Target, vg.Target) || !packagesCompatible(cg.Package, vg.Package) {
+				continue
+			}
+			if shareAnyID(cg.AllIdentifiers(), vgIDs) {
+				matches = append(matches, gIdx)
+			}
+		}
+		if len(matches) == 1 {
+			concreteGroups[matches[0]] = mergeTwoFindings(concreteGroups[matches[0]], vg)
+		} else {
+			unmatchedVless = append(unmatchedVless, vg)
+		}
+	}
+
+	out := make([]model.Finding, 0, len(concreteGroups)+len(unmatchedVless))
+	for _, f := range append(concreteGroups, unmatchedVless...) {
+		allIDs := f.AllIdentifiers()
+		f.CanonicalID = chooseCanonicalID(allIDs)
+		f.Aliases = excludeCanonical(allIDs, f.CanonicalID)
+		f.Fingerprint = f.ComputeFingerprint()
+		out = append(out, f)
+	}
+	return out
+}
+
+func groupVulns(items []model.Finding, requireExactVersion bool) []model.Finding {
+	if len(items) == 0 {
+		return nil
+	}
+	// Pre-sort canonically so group merging is completely order-independent across input permutations.
+	ordered := make([]model.Finding, len(items))
+	copy(ordered, items)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.CanonicalID != b.CanonicalID {
+			return a.CanonicalID < b.CanonicalID
+		}
+		if a.Target != b.Target {
+			return a.Target < b.Target
+		}
+		if a.Package != b.Package {
+			return a.Package < b.Package
+		}
+		if normalizeVersion(a.InstalledVersion) != normalizeVersion(b.InstalledVersion) {
+			return normalizeVersion(a.InstalledVersion) < normalizeVersion(b.InstalledVersion)
+		}
+		return strings.Join(a.Sources, ",") < strings.Join(b.Sources, ",")
+	})
+
+	parent := make([]int, len(ordered))
 	for i := range parent {
 		parent[i] = i
 	}
-	var find func(int) int
-	find = func(x int) int {
+	find := func(x int) int {
 		for parent[x] != x {
 			parent[x] = parent[parent[x]]
 			x = parent[x]
@@ -146,10 +216,10 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 	}
 
 	idToIndices := make(map[string][]int)
-	for i, ids := range expandedIDs {
-		for _, id := range ids {
+	for i, f := range ordered {
+		for _, id := range f.AllIdentifiers() {
 			for _, prev := range idToIndices[id] {
-				if vulnsMergeable(vulns[prev], vulns[i]) {
+				if vulnsMergeable(ordered[prev], f, requireExactVersion) {
 					union(prev, i)
 				}
 			}
@@ -157,38 +227,52 @@ func deduplicateVulns(vulns []model.Finding, external map[string]Entry) []model.
 		}
 	}
 
-	groups := make(map[int]model.Finding)
-	for i, f := range vulns {
+	byRoot := make(map[int]model.Finding)
+	var roots []int
+	for i, f := range ordered {
 		root := find(i)
-		if existing, ok := groups[root]; ok {
-			groups[root] = mergeTwoFindings(existing, f)
+		if existing, ok := byRoot[root]; ok {
+			byRoot[root] = mergeTwoFindings(existing, f)
 		} else {
-			groups[root] = f
+			byRoot[root] = f
+			roots = append(roots, root)
 		}
 	}
-
-	out := make([]model.Finding, 0, len(groups))
-	for _, f := range groups {
-		allIDs := f.AllIdentifiers()
-		f.CanonicalID = chooseCanonicalID(allIDs)
-		f.Aliases = excludeCanonical(allIDs, f.CanonicalID)
-		f.Fingerprint = f.ComputeFingerprint()
-		out = append(out, f)
+	sort.Ints(roots)
+	out := make([]model.Finding, 0, len(roots))
+	for _, r := range roots {
+		out = append(out, byRoot[r])
 	}
 	return out
 }
 
-func vulnsMergeable(a, b model.Finding) bool {
+func vulnsMergeable(a, b model.Finding, requireExactVersion bool) bool {
 	if !targetsCompatible(a.Target, b.Target) {
 		return false
 	}
 	if !packagesCompatible(a.Package, b.Package) {
 		return false
 	}
-	if !versionsCompatible(a.InstalledVersion, b.InstalledVersion) {
-		return false
+	if requireExactVersion {
+		return normalizeVersion(a.InstalledVersion) == normalizeVersion(b.InstalledVersion)
 	}
 	return true
+}
+
+func shareAnyID(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(a))
+	for _, id := range a {
+		set[id] = struct{}{}
+	}
+	for _, id := range b {
+		if _, ok := set[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // targetsCompatible prevents root `go.mod` reachability (NOT_REACHABLE) from bleeding into `svc/go.mod`.
@@ -201,13 +285,8 @@ func targetsCompatible(t1, t2 string) bool {
 	return a == b
 }
 
-func versionsCompatible(v1, v2 string) bool {
-	a := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v1)), "v")
-	b := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v2)), "v")
-	if a == "" || b == "" {
-		return true
-	}
-	return a == b
+func normalizeVersion(v string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v")
 }
 
 func mergeTwoFindings(a, b model.Finding) model.Finding {
@@ -242,6 +321,9 @@ func mergeTwoFindings(a, b model.Finding) model.Finding {
 	}
 	if out.SnippetHash == "" {
 		out.SnippetHash = b.SnippetHash
+	}
+	if out.ValueHash == "" {
+		out.ValueHash = b.ValueHash
 	}
 	if out.CallStackSample == "" {
 		out.CallStackSample = b.CallStackSample
